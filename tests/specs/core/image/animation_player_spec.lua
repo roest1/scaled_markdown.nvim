@@ -1,0 +1,98 @@
+local animation_player = require 'scaled_markdown.core.image.animation_player'
+local expect = require 'harness.assertions'
+local graphics_image_registry =
+  require 'scaled_markdown.core.text_art.graphics_image_registry'
+local plugin_session = require 'helpers.plugin_session'
+local positioned_image_painter =
+  require 'scaled_markdown.core.render.positioned_image_painter'
+local spec = require 'harness.spec'
+local stub = require 'harness.stub'
+
+local FRAME_DELAY_MS = 40
+local WAIT_MS = 1000
+
+---@return integer
+local function register_animation()
+  local image_id = graphics_image_registry.register_positioned('poster', 4, 2)
+  animation_player.register(
+    image_id,
+    { 'one', 'two', 'three' },
+    { FRAME_DELAY_MS, FRAME_DELAY_MS, FRAME_DELAY_MS },
+    true
+  )
+  return image_id
+end
+
+---@return string[]
+local function capture_sent()
+  ---@type string[]
+  local sent = {}
+  stub.replace(
+    vim.api,
+    'nvim_ui_send',
+    ---@param output string
+    function(output) sent[#sent + 1] = output end
+  )
+  return sent
+end
+
+spec.describe('animation_player', function()
+  spec.before_each(function()
+    plugin_session.start { renderer = 'plain' }
+    -- A real repaint would report this headless screen as empty and pause
+    -- the animation; the specs report placements themselves.
+    stub.replace(positioned_image_painter, 'request_repaint', function() end)
+  end)
+  spec.after_each(function() animation_player.reset() end)
+
+  spec.it('shows the first frame in place of the still picture', function()
+    local image_id = register_animation()
+    expect.equal(
+      graphics_image_registry.positioned(image_id).payload,
+      'one',
+      'first frame'
+    )
+  end)
+
+  spec.it('sends the next frames where the picture was painted', function()
+    local sent = capture_sent()
+    local image_id = register_animation()
+    animation_player.on_painted {
+      { screen_row = 3, screen_col = 5, image_id = image_id },
+    }
+    vim.wait(WAIT_MS, function() return #sent >= 2 end)
+    expect.at_least(#sent, 2, 'frames sent')
+    expect.matches(sent[1], '\27%[3;5Htwo', 'second frame at its place')
+  end)
+
+  spec.it('pauses a picture that is not painted whole', function()
+    local sent = capture_sent()
+    local image_id = register_animation()
+    animation_player.on_painted {
+      { screen_row = 3, screen_col = 5, image_id = image_id, strip = 1 },
+    }
+    vim.wait(FRAME_DELAY_MS * 3, function() return #sent > 0 end)
+    expect.equal(#sent, 0, 'nothing sent')
+  end)
+
+  spec.it('stops on the last frame without loop', function()
+    local sent = capture_sent()
+    local image_id = graphics_image_registry.register_positioned('poster', 4, 2)
+    animation_player.register(
+      image_id,
+      { 'one', 'two' },
+      { FRAME_DELAY_MS, FRAME_DELAY_MS },
+      false
+    )
+    animation_player.on_painted {
+      { screen_row = 1, screen_col = 1, image_id = image_id },
+    }
+    vim.wait(FRAME_DELAY_MS * 6, function() return false end)
+    expect.equal(#sent, 1, 'one step')
+    expect.equal(
+      graphics_image_registry.positioned(image_id).payload,
+      'two',
+      'last frame'
+    )
+  end)
+end)

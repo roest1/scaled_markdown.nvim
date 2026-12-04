@@ -29,6 +29,33 @@ local function inline_texts(buf)
 end
 
 spec.describe('html_tag render', function()
+  spec.it(
+    'finds an opening tag the parser misses for a bare attribute',
+    function()
+      local buf = plugin_session.render_only(
+        MOD_NAME,
+        { 'a <b hidden title="x">bold</b> z' }
+      )
+      expect.equal(
+        conceal_reader.visible_text(buf, 0),
+        'a bold z',
+        'tags hidden'
+      )
+    end
+  )
+
+  spec.it('leaves a tag inside a code span alone', function()
+    local buf = plugin_session.render_only(
+      MOD_NAME,
+      { '`<b hidden title="x">` and </b>' }
+    )
+    expect.matches(
+      conceal_reader.visible_text(buf, 0),
+      '<b hidden',
+      'code span kept'
+    )
+  end)
+
   spec.it('hides tags and highlights the element content', function()
     local buf = plugin_session.render_only(MOD_NAME, { 'a <b>bold</b> z' })
     expect.equal(conceal_reader.visible_text(buf, 0), 'a bold z', 'tags hidden')
