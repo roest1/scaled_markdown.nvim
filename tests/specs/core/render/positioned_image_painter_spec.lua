@@ -128,6 +128,45 @@ spec.describe('positioned image painter', function()
     end
   )
 
+  spec.it('draws the cell rows of a clipped image that fit', function()
+    local buf = vim.api.nvim_get_current_buf()
+    local last_text_row = vim.fn.line 'w$' - 1
+    local image_id = graphics_image_registry.register_positioned(
+      PAYLOAD,
+      IMAGE_COLUMNS,
+      IMAGE_ROWS,
+      { 'first', 'second' }
+    )
+    image_placement_registry.add(
+      buf,
+      { row = last_text_row, col = 0, image_id = image_id }
+    )
+    expect.deep_equal(screen_image_geometry.collect(), {
+      {
+        screen_row = last_text_row + 1,
+        screen_col = 1,
+        image_id = image_id,
+        strip = 1,
+      },
+    }, 'first strip only')
+  end)
+
+  spec.it('sends the strip in place of the whole image', function()
+    local image_id = graphics_image_registry.register_positioned(
+      PAYLOAD,
+      IMAGE_COLUMNS,
+      IMAGE_ROWS,
+      { 'first', 'second' }
+    )
+    expect.equal(
+      positioned_image_painter.build_output {
+        { screen_row = 3, screen_col = 5, image_id = image_id, strip = 2 },
+      },
+      '\27[?2026h\0277\27[3;5Hsecond\0278\27[?2026l',
+      'output'
+    )
+  end)
+
   spec.it('paints only when sixel is the active protocol', function()
     local sent = capture_terminal_output()
     place_image(2)

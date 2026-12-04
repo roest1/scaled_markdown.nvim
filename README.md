@@ -97,6 +97,10 @@ require('scaled_markdown').setup({
     allow_tmux_passthrough = true,
     graphics_protocol = 'auto',
   },
+  images = {
+    enabled = true,
+    command = 'magick',
+  },
   mods = {},
 })
 ```
@@ -108,6 +112,7 @@ Optional keys:
 - `terminal.cell_width_pixels` / `terminal.cell_height_pixels`: set the cell size by hand when it cannot be measured.
 - `terminal.graphics_protocol`: `auto`, `kitty_placeholder`, `sixel` or `none`.
 - `terminal.allow_tmux_passthrough`: lets the plugin turn on `allow-passthrough` for its own tmux pane. With `false`, graphics inside tmux need you to set it yourself.
+- `images.enabled` / `images.command`: draw pictures; see [Pictures](#pictures).
 
 ## Renderers
 
@@ -140,6 +145,17 @@ With sixel, keep these limits in mind:
 - xterm needs sixel turned on and enough color registers, for example `xterm -ti vt340 -xrm 'XTerm*numColorRegisters: 256'`
 
 If detection gets it wrong, set `terminal.graphics_protocol` to `kitty_placeholder`, `sixel` or `none`. Sixel cannot scale images, so headings only line up with the text when the cell size is right. `:checkhealth scaled_markdown` shows the protocol in use and whether the cell size was measured.
+
+### Pictures
+
+On a sixel terminal, an image that stands alone on its line, `![alt](path)` or `<img src="path">`, is drawn as a picture. Everything else keeps showing its icon and label: images that share a line with text, remote and `data:` URLs (fetching them would reach the network each time a document opens), and any image while it is being converted.
+
+- Pictures are converted by ImageMagick (`images.command`, `magick` by default), so any format it reads works, SVG included. Without it, images show their label as before.
+- A path is relative to the document; a leading `/` means the repository root, as on GitHub.
+- A picture keeps its own size and only shrinks to fit the window. An `<img width="...">` sets its width at ten CSS pixels per column (GitHub's text column is about 890 pixels, close to 90 columns), or a percentage of the text width.
+- Inside `<p align="center">` or `<div align="center">`, a picture is centered in the text width, as on GitHub.
+- A picture that is partly scrolled off shows the rows still on screen. It is also cut into one strip per cell row for this, which costs about a fifth more memory than the picture alone.
+- Like headings, a picture is sent again whenever its rows are redrawn, so large pictures cost more while scrolling.
 
 ### Inside tmux
 
