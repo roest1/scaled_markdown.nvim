@@ -1,5 +1,6 @@
 local GRAPHICS_PROTOCOL_ENUM =
   require 'scaled_markdown.core.enums.graphics_protocol_enum'
+local animation_player = require 'scaled_markdown.core.image.animation_player'
 local config_store = require 'scaled_markdown.core.config.config_store'
 local graphics_image_registry =
   require 'scaled_markdown.core.text_art.graphics_image_registry'
@@ -10,6 +11,7 @@ local terminal_cell_size =
   require 'scaled_markdown.core.terminal.terminal_cell_size'
 local terminal_image_background =
   require 'scaled_markdown.core.terminal.terminal_image_background'
+local motion_frames = require 'scaled_markdown.core.image.motion_frames'
 
 -- GitHub's text column is about 890 CSS pixels, close to 90 terminal columns,
 -- so a `width` attribute converts at ten CSS pixels per column.
@@ -19,6 +21,13 @@ local CSS_PIXELS_PER_COLUMN = 10
 local VECTOR_DENSITY = '288'
 ---@type table<string, boolean>
 local VECTOR_EXTENSIONS = { svg = true, svgz = true }
+-- Formats that can hold more than one frame. Anything else draws still.
+---@type table<string, boolean>
+local ANIMATED_EXTENSIONS = { gif = true, webp = true }
+---@type table<string, boolean>
+local VIDEO_EXTENSIONS =
+  { mp4 = true, webm = true, mov = true, m4v = true, mkv = true, ogv = true }
+local POSTER_FILE = 'poster.png'
 local FIRST_FRAME_SUFFIX = '[0]'
 local WHOLE_IMAGE_FILE = 'whole.six'
 local STRIP_FILES = 'strip-%04d.six'
@@ -36,11 +45,15 @@ local FAILED_RESULT = false
 ---@field columns integer
 ---@field rows integer
 
+---@class MotionProps
+---@field loop boolean
+
 ---@class ImageRequestProps
 ---@field source ImageSourceProps
 ---@field max_columns integer
 ---@field max_rows integer
 ---@field width_columns? integer
+---@field motion? MotionProps play it, when it has more than one frame
 
 ---@class image_service
 local image_service = {}
@@ -55,6 +68,30 @@ local ready_listener = nil
 ---@return ImagesProps
 local function images_config()
   return config_store.get().images --[[@as ImagesProps]]
+end
+
+---@param path string
+---@return string
+local function extension(path) return vim.fn.fnamemodify(path, ':e'):lower() end
+
+---@param path string
+---@return boolean
+function image_service.is_video(path)
+  return VIDEO_EXTENSIONS[extension(path)] == true
+end
+
+---@param path string
+---@return boolean
+function image_service.is_animated_format(path)
+  return ANIMATED_EXTENSIONS[extension(path)] == true
+end
+
+-- A video's picture comes from ffmpeg, so it needs ffmpeg as well.
+---@param path string
+---@return boolean
+function image_service.can_draw(path)
+  return not image_service.is_video(path)
+    or vim.fn.executable(images_config().ffmpeg) == 1
 end
 
 ---@return boolean
@@ -84,9 +121,9 @@ end
 ---@param request ImageRequestProps
 ---@param cell_size CellSizeProps
 ---@param directory string
+---@param path string the image file, or a video's first frame
 ---@return string[]
-local function build_command(request, cell_size, directory)
-  local path = request.source.path
+local function build_command(request, cell_size, directory, path)
   local columns =
     math.min(request.width_columns or math.huge, request.max_columns)
   local geometry = ('%dx%d'):format(
@@ -97,7 +134,7 @@ local function build_command(request, cell_size, directory)
   if not request.width_columns then geometry = geometry .. '>' end
   ---@type string[]
   local command = { images_config().command }
-  if VECTOR_EXTENSIONS[(vim.fn.fnamemodify(path, ':e')):lower()] then
+  if VECTOR_EXTENSIONS[extension(path)] then
     vim.list_extend(command, { '-density', VECTOR_DENSITY })
   end
   -- Flatten onto the color of the cells around the image, as the heading
@@ -172,12 +209,51 @@ local function register(directory, cell_size)
   }
 end
 
+---@param art ImageArtProps
+local function release(art)
+  animation_player.forget(art.positioned_image_id)
+  graphics_image_registry.release(art)
+end
+
 ---@param key string
 ---@param art ImageArtProps|false
 local function store(key, art)
   local previous_art = cached_art_by_key[key]
-  if previous_art then graphics_image_registry.release(previous_art) end
+  if previous_art then release(previous_art) end
   cached_art_by_key[key] = art
+end
+
+-- Encodes the frames after the still picture is drawn, so the picture shows
+-- at once and starts to move when its frames are ready.
+---@param key string
+---@param request ImageRequestProps
+---@param art ImageArtProps
+local function animate(key, request, art)
+  local images = images_config()
+  local motion = request.motion
+  if not (motion and images.animate) then return end
+  local image = graphics_image_registry.positioned(art.positioned_image_id)
+  local width, height = (image and image.payload or ''):match(
+    RASTER_ATTRIBUTES_PATTERN
+  )
+  if not width then return end
+  motion_frames.encode({
+    path = request.source.path,
+    is_video = image_service.is_video(request.source.path),
+    width = tonumber(width) --[[@as integer]],
+    height = tonumber(height) --[[@as integer]],
+    background = terminal_image_background.resolve(),
+    magick = images.command,
+    ffmpeg = images.ffmpeg,
+  }, function(frames)
+    if not frames or cached_art_by_key[key] ~= art then return end
+    animation_player.register(
+      art.positioned_image_id,
+      frames.frames,
+      frames.delays_ms,
+      motion.loop
+    )
+  end)
 end
 
 ---@param key string
@@ -187,21 +263,49 @@ local function start(key, request, cell_size)
   pending_keys[key] = true
   local directory = vim.fn.tempname()
   vim.fn.mkdir(directory, 'p')
+  ---@param result vim.SystemCompleted
+  local function on_converted(result)
+    pending_keys[key] = nil
+    local art = result.code == 0 and register(directory, cell_size)
+      or FAILED_RESULT
+    store(key, art)
+    vim.fn.delete(directory, 'rf')
+    if art then animate(key, request, art) end
+    if ready_listener then ready_listener() end
+  end
+  ---@param path string
+  local function convert(path)
+    process_runner.run_async(
+      build_command(request, cell_size, directory, path),
+      { text = false },
+      vim.schedule_wrap(on_converted)
+    )
+  end
+  if not image_service.is_video(request.source.path) then
+    convert(request.source.path)
+    return
+  end
+  -- A video's still picture is its first frame.
+  local poster = vim.fs.joinpath(directory, POSTER_FILE)
   process_runner.run_async(
-    build_command(request, cell_size, directory),
+    {
+      images_config().ffmpeg,
+      '-v',
+      'error',
+      '-i',
+      request.source.path,
+      '-frames:v',
+      '1',
+      poster,
+    },
     { text = false },
-    ---@param result vim.SystemCompleted
-    function(result)
-      vim.schedule(function()
-        pending_keys[key] = nil
-        store(
-          key,
-          result.code == 0 and register(directory, cell_size) or FAILED_RESULT
-        )
-        vim.fn.delete(directory, 'rf')
-        if ready_listener then ready_listener() end
-      end)
-    end
+    vim.schedule_wrap(function(result)
+      if result.code ~= 0 then
+        on_converted(result)
+        return
+      end
+      convert(poster)
+    end)
   )
 end
 
@@ -217,6 +321,7 @@ function image_service.request(request)
     request.max_columns,
     request.max_rows,
     request.width_columns or '',
+    request.motion and tostring(request.motion.loop) or '',
     cell_size.width,
     cell_size.height,
     terminal_image_background.resolve(),
@@ -232,9 +337,10 @@ function image_service.set_ready_listener(listener) ready_listener = listener en
 
 function image_service.clear_cache()
   for _, art in pairs(cached_art_by_key) do
-    if art then graphics_image_registry.release(art) end
+    if art then release(art) end
   end
   cached_art_by_key = {}
+  animation_player.reset()
 end
 
 return image_service

@@ -18,6 +18,11 @@ local WINDOW_ROW_MARGIN = 2
 ---@field src? string
 ---@field width? string
 ---@field is_centered? boolean
+---@field video? VideoBlockProps a <video> tag, in place of an image
+
+---@class VideoBlockProps
+---@field autoplay boolean
+---@field loop boolean
 
 ---@type [string, string][]
 local BLANK_VIRTUAL_LINE = {}
@@ -33,12 +38,24 @@ local function stands_alone(line, block)
     and line:sub(block.end_col + 1):match(WHITESPACE_ONLY_PATTERN) ~= nil
 end
 
+-- GitHub plays an animated GIF by itself, and a <video> only with autoplay.
+---@param block ImageBlockProps
+---@param path string
+---@return MotionProps?
+local function resolve_motion(block, path)
+  if block.video then
+    return block.video.autoplay and { loop = block.video.loop } or nil
+  end
+  if image_service.is_animated_format(path) then return { loop = true } end
+  return nil
+end
+
 ---@param context_dto RenderContextProps<ModConfigProps>
 ---@param block ImageBlockProps
 ---@return ImageArtProps?
 local function request_art(context_dto, block)
   local source = image_source.resolve(context_dto.buf, block.src)
-  if not source then return nil end
+  if not source or not image_service.can_draw(source.path) then return nil end
   local max_columns = math.max(1, context_dto.text_area_width - block.start_col)
   local art = image_service.request {
     source = source,
@@ -48,6 +65,7 @@ local function request_art(context_dto, block)
       vim.api.nvim_win_get_height(context_dto.win) - WINDOW_ROW_MARGIN
     ),
     width_columns = image_service.parse_width(block.width, max_columns),
+    motion = resolve_motion(block, source.path),
   }
   return art or nil
 end

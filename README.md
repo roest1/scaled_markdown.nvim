@@ -100,6 +100,8 @@ require('scaled_markdown').setup({
   images = {
     enabled = true,
     command = 'magick',
+    animate = true,
+    ffmpeg = 'ffmpeg',
   },
   mods = {},
 })
@@ -113,6 +115,7 @@ Optional keys:
 - `terminal.graphics_protocol`: `auto`, `kitty_placeholder`, `sixel` or `none`.
 - `terminal.allow_tmux_passthrough`: lets the plugin turn on `allow-passthrough` for its own tmux pane. With `false`, graphics inside tmux need you to set it yourself.
 - `images.enabled` / `images.command`: draw pictures; see [Pictures](#pictures).
+- `images.animate` / `images.ffmpeg`: play animated GIFs and videos; see [Pictures](#pictures).
 
 ## Renderers
 
@@ -156,6 +159,8 @@ On a sixel terminal, an image that stands alone on its line, `![alt](path)` or `
 - Inside `<p align="center">` or `<div align="center">`, a picture is centered in the text width, as on GitHub.
 - A picture that is partly scrolled off shows the rows still on screen. It is also cut into one strip per cell row for this, which costs about a fifth more memory than the picture alone.
 - Like headings, a picture is sent again whenever its rows are redrawn, so large pictures cost more while scrolling.
+- An animated GIF or WebP plays, as on GitHub. A local `<video src="clip.mp4">` shows its first frame, and plays when it has `autoplay`; `loop` makes it loop. Videos need ffmpeg (`images.ffmpeg`).
+- Each frame is converted once, in the background, and kept; playing sends one frame at a time, only while the whole picture is on screen. A picture that is scrolled partly off or covered pauses. A frame of a busy 600 pixel wide video is about 100 KB, so two such videos playing at 12 frames per second send close to 1 MB a second to the terminal. `images.animate = false` keeps every picture still.
 
 ### Inside tmux
 
