@@ -21,9 +21,20 @@ local READER_BY_EXTENSION = {
   svgz = 'svgz',
 }
 
+-- The ffmpeg demuxer for each video extension, named for the same reason.
+---@type table<string, string>
+local DEMUXER_BY_EXTENSION = {
+  mp4 = 'mov',
+  m4v = 'mov',
+  mov = 'mov',
+  webm = 'matroska',
+  mkv = 'matroska',
+  ogv = 'ogg',
+}
+
 ---@class ImageSourceProps
 ---@field path string
----@field reader string
+---@field reader string the ImageMagick reader, or for a video the ffmpeg demuxer
 ---@field version string
 
 ---@type table<string, string>
@@ -34,6 +45,16 @@ local THEME_BY_FRAGMENT = {
 
 ---@class image_source
 local image_source = {}
+
+---@param path string
+---@return string
+local function extension(path) return vim.fn.fnamemodify(path, ':e'):lower() end
+
+---@param path string
+---@return boolean
+function image_source.is_video(path)
+  return DEMUXER_BY_EXTENSION[extension(path)] ~= nil
+end
 
 -- GitHub shows an image whose URL ends in #gh-dark-mode-only only in its dark
 -- theme, and #gh-light-mode-only only in its light theme. Here 'background'
@@ -85,7 +106,10 @@ function image_source.resolve(buf, src)
   if cleaned == '' or cleaned:match(URL_SCHEME_PATTERN) then return nil end
   local path = to_absolute(buf, cleaned)
   local reader = path
-    and READER_BY_EXTENSION[vim.fn.fnamemodify(path, ':e'):lower()]
+    and (
+      READER_BY_EXTENSION[extension(path)]
+      or DEMUXER_BY_EXTENSION[extension(path)]
+    )
   local stat = reader and vim.uv.fs_stat(path --[[@as string]])
   if not stat or stat.type ~= FILE_TYPE then return nil end
   return {
