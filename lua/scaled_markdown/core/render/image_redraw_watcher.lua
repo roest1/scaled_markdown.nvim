@@ -19,6 +19,9 @@ local function collect_image_rows(buf)
   if not buffer_state_store.is_attached(buf) then return false end
   for _, placement in ipairs(image_placement_registry.list(buf)) do
     is_image_row[placement.row] = true
+    -- Virtual lines below a row are drawn as filler of the next row, which is
+    -- all that is left on screen once the image's own row scrolls off the top.
+    is_image_row[placement.row + 1] = true
   end
   return next(is_image_row) ~= nil
 end
