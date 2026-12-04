@@ -20,6 +20,9 @@ local FRAME_FILE_PATTERN = '^frame%-%d+%.six$'
 local SOURCE_FILES = 'src-%04d.png'
 local SOURCE_FILE_PATTERN = '^src%-%d+%.png$'
 -- mogrify keeps each source's name and changes its extension.
+-- A video frame takes about 0.1 s to encode, so 300 frames in one process
+-- take half a minute. Split across processes they are ready in seconds.
+local MAX_VIDEO_ENCODERS = 8
 local VIDEO_FRAME_FORMAT = 'six'
 local VIDEO_FRAME_FILE_PATTERN = '^src%-%d+%.six$'
 local DELAYS_FILE = 'delays.txt'
@@ -200,6 +203,21 @@ local function build_video_command(props, directory, sources)
   return command
 end
 
+-- Contiguous runs of the sources, one per encoder.
+---@param sources string[]
+---@return string[][]
+local function split_sources(sources)
+  local parallelism = math.floor(vim.uv.available_parallelism() / 2)
+  local count = math.max(1, math.min(MAX_VIDEO_ENCODERS, parallelism))
+  local size = math.ceil(#sources / count)
+  ---@type string[][]
+  local chunks = {}
+  for first = 1, #sources, size do
+    chunks[#chunks + 1] = vim.list_slice(sources, first, first + size - 1)
+  end
+  return chunks
+end
+
 -- The pixels of every frame the animation would decode, or nil when they
 -- cannot be read.
 ---@param output string
@@ -296,7 +314,24 @@ function motion_frames.encode(props, on_done)
           finish(nil)
           return
         end
-        encode_sixel(build_video_command(props, directory, sources))
+        local chunks = split_sources(sources)
+        local remaining = #chunks
+        local has_failed = false
+        for _, chunk in ipairs(chunks) do
+          process_runner.run_async(
+            build_video_command(props, directory, chunk),
+            { text = false, timeout = magick_limits.TIMEOUT_MS },
+            vim.schedule_wrap(
+              ---@param encoded vim.SystemCompleted
+              function(encoded)
+                has_failed = has_failed or encoded.code ~= 0
+                remaining = remaining - 1
+                if remaining > 0 then return end
+                finish(not has_failed and collect(directory, true) or nil)
+              end
+            )
+          )
+        end
       end
     )
   )
