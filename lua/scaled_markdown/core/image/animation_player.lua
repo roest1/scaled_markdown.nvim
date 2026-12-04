@@ -2,11 +2,19 @@ local graphics_image_registry =
   require 'scaled_markdown.core.text_art.graphics_image_registry'
 local positioned_image_painter =
   require 'scaled_markdown.core.render.positioned_image_painter'
+local screen_image_geometry =
+  require 'scaled_markdown.core.render.screen_image_geometry'
 
 -- The timer checks every animation this often; each one advances only when
 -- its own frame delay has passed.
 local TICK_MS = 20
 local MIN_FRAME_DELAY_MS = 20
+local PLACEMENT_KEY_FORMAT = '%d@%d,%d'
+-- Modes where neovim draws over the text area without a repaint of the
+-- pictures: the command line with its completion menu, and the hit-enter and
+-- more prompts of a long message.
+---@type table<string, boolean>
+local OVERDRAWING_MODE_PREFIXES = { c = true, r = true }
 
 ---@class AnimationProps
 ---@field frames string[]
@@ -48,27 +56,82 @@ local function is_finished(animation)
   return not animation.loop and animation.index == #animation.frames
 end
 
+---@param placement ScreenImagePlacementProps
+---@return string
+local function placement_key(placement)
+  return PLACEMENT_KEY_FORMAT:format(
+    placement.image_id,
+    placement.screen_row,
+    placement.screen_col
+  )
+end
+
+-- A popup menu or a message drawn over a picture is not a window, so the
+-- painter's check for covering windows does not see it.
+---@return boolean
+local function is_screen_overdrawn()
+  if vim.fn.pumvisible() == 1 then return true end
+  return OVERDRAWING_MODE_PREFIXES[vim.api.nvim_get_mode().mode:sub(1, 1)]
+    == true
+end
+
+-- The whole pictures that are on screen right now, where they are. The
+-- painter's last placements go stale when the window switches buffers, a
+-- window covers them or a scroll has not been painted yet.
+---@return table<string, boolean>
+local function collect_visible_keys()
+  ---@type table<string, boolean>
+  local keys = {}
+  for _, placement in ipairs(screen_image_geometry.collect()) do
+    if not placement.strip then keys[placement_key(placement)] = true end
+  end
+  return keys
+end
+
 local function tick()
   local now = vim.uv.now()
-  ---@type ScreenImagePlacementProps[]
-  local due_placements = {}
+  -- Decided once per picture, so every copy of it on screen gets the frame.
+  ---@type table<integer, boolean>
+  local is_due_by_image_id = {}
   local has_running = false
+  local has_due = false
   for _, placement in ipairs(playing_placements) do
     local animation = animations_by_image_id[placement.image_id]
     if animation and not is_finished(animation) then
       has_running = true
-      if now >= animation.due_ms then
-        animation.index = animation.index % #animation.frames + 1
-        animation.due_ms = now + animation.delays_ms[animation.index]
-        show_frame(placement.image_id, animation.frames[animation.index])
-        due_placements[#due_placements + 1] = placement
+      if is_due_by_image_id[placement.image_id] == nil then
+        is_due_by_image_id[placement.image_id] = now >= animation.due_ms
       end
+      has_due = has_due or is_due_by_image_id[placement.image_id]
+    end
+  end
+  if not has_running then
+    stop_timer()
+    return
+  end
+  if not has_due or is_screen_overdrawn() then return end
+  for image_id, is_due in pairs(is_due_by_image_id) do
+    local animation = animations_by_image_id[image_id]
+    if is_due then
+      animation.index = animation.index % #animation.frames + 1
+      animation.due_ms = now + animation.delays_ms[animation.index]
+      show_frame(image_id, animation.frames[animation.index])
+    end
+  end
+  local visible_keys = collect_visible_keys()
+  ---@type ScreenImagePlacementProps[]
+  local due_placements = {}
+  for _, placement in ipairs(playing_placements) do
+    if
+      is_due_by_image_id[placement.image_id]
+      and visible_keys[placement_key(placement)]
+    then
+      due_placements[#due_placements + 1] = placement
     end
   end
   if #due_placements > 0 then
     vim.api.nvim_ui_send(positioned_image_painter.build_output(due_placements))
   end
-  if not has_running then stop_timer() end
 end
 
 local function start_timer()

@@ -87,9 +87,7 @@ local function extension(path) return vim.fn.fnamemodify(path, ':e'):lower() end
 
 ---@param path string
 ---@return boolean
-function image_service.is_video(path)
-  return image_source.is_video(path)
-end
+function image_service.is_video(path) return image_source.is_video(path) end
 
 ---@param path string
 ---@return boolean

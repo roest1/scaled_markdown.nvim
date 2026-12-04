@@ -44,6 +44,25 @@ spec.describe('html_tag render', function()
     end
   )
 
+  spec.it('recovers a missed opening tag after a paired one', function()
+    local buf = plugin_session.render_only(
+      MOD_NAME,
+      { 'a <b>x</b> b', 'c <b hidden title="y">z</b> d' }
+    )
+    expect.equal(conceal_reader.visible_text(buf, 0), 'a x b', 'first line')
+    expect.equal(conceal_reader.visible_text(buf, 1), 'c z d', 'second line')
+  end)
+
+  spec.it('leaves a backslash-escaped tag alone', function()
+    local buf =
+      plugin_session.render_only(MOD_NAME, { '\\<b hidden title="x">bold</b>' })
+    expect.matches(
+      conceal_reader.visible_text(buf, 0),
+      '<b hidden',
+      'escaped tag kept'
+    )
+  end)
+
   spec.it('leaves a tag inside a code span alone', function()
     local buf = plugin_session.render_only(
       MOD_NAME,

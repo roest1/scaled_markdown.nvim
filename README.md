@@ -161,8 +161,8 @@ On a sixel terminal, an image that stands alone on its line, `![alt](path)` or `
 - Inside `<p align="center">` or `<div align="center">`, a picture is centered in the text width, as on GitHub.
 - A picture that is partly scrolled off shows the rows still on screen. It is also cut into one strip per cell row for this, which costs about a fifth more memory than the picture alone.
 - Like headings, a picture is sent again whenever its rows are redrawn, so large pictures cost more while scrolling.
-- An animated GIF or WebP plays, as on GitHub. A local `<video src="clip.mp4">` shows its first frame, and plays when it has `autoplay`; `loop` makes it loop. Videos need ffmpeg (`images.ffmpeg`).
-- Each frame is converted once, in the background, and kept; playing sends one frame at a time, only while the whole picture is on screen. A picture that is scrolled partly off or covered pauses. A frame of a busy 600 pixel wide video is about 100 KB, so two such videos playing at 12 frames per second send close to 1 MB a second to the terminal. `images.animate = false` keeps every picture still.
+- An animated GIF or WebP plays, as on GitHub. A local `<video src="clip.mp4">` (MP4, M4V, MOV, WebM, MKV or OGV) shows its first frame, and plays when it has `autoplay`; `loop` makes it loop. Videos need ffmpeg (`images.ffmpeg`), which reads only local files, as the container the extension names. A video plays its first 25 seconds (300 frames at 12 a second).
+- Each frame is converted once, in the background, and kept; playing sends one frame at a time, only while the whole picture is on screen. A picture that is scrolled partly off, covered by a window or the popup menu, or under the command line or a long message pauses. Frames count toward the same 128 MB as the pictures, so many animations evict older pictures rather than add up. A frame of a 600 pixel wide video is 30 to 100 KB of sixel depending on how busy it is: two such videos measured about 830 KB a second, and busy ones can pass 2 MB a second. `images.animate = false` keeps every picture still.
 
 ### Inside tmux
 

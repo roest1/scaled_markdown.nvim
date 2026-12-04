@@ -53,20 +53,35 @@ local function is_in_code_span(node, row, col)
   return false
 end
 
+-- Pairs tags like nesting does: walking back, each closing tag of the same
+-- name takes the next opening tag, so an opening tag already paired with an
+-- earlier closing tag does not count.
 ---@param tags HtmlTagProps[]
 ---@param closing_index integer
 ---@return boolean
 local function has_opening(tags, closing_index)
   local name = tags[closing_index].name
+  local depth = 0
   for index = closing_index - 1, 1, -1 do
-    if
-      tags[index].name == name
-      and tags[index].kind ~= HTML_TAG_KIND_ENUM.CLOSING
-    then
-      return true
+    local tag = tags[index]
+    if tag.name == name and tag.kind == HTML_TAG_KIND_ENUM.CLOSING then
+      depth = depth + 1
+    elseif tag.name == name and tag.kind == HTML_TAG_KIND_ENUM.OPENING then
+      if depth == 0 then return true end
+      depth = depth - 1
     end
   end
   return false
+end
+
+-- A backslash before `<` makes it literal text in CommonMark; an even run of
+-- backslashes escapes itself instead.
+---@param line string
+---@param col integer
+---@return boolean
+local function is_escaped(line, col)
+  local backslashes = line:sub(1, col):match '\\*$'
+  return #backslashes % 2 == 1
 end
 
 -- The inline markdown parser does not see an opening tag that has a bare
@@ -92,6 +107,7 @@ local function recover_openings(node, buf, tags)
         if
           tag.kind == HTML_TAG_KIND_ENUM.OPENING
           and tag.name == closing_tag.name
+          and not is_escaped(line, tag.start_col)
           and not is_in_code_span(node, row, tag.start_col)
         then
           opening_tag = tag
