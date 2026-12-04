@@ -23,14 +23,11 @@ local FIRST_FRAME_SUFFIX = '[0]'
 -- Any file a document points at gets converted, including files from a
 -- repository you just cloned, so ImageMagick runs with limits: a small file
 -- that declares a huge picture fails instead of taking memory and disk.
+-- There is no memory limit: past it ImageMagick moves the picture to disk,
+-- and ImageMagick 7.1 then aborts while resizing it, so a large photo would
+-- never be drawn. The area limit bounds the memory instead.
 ---@type string[]
 local RESOURCE_LIMITS = {
-  '-limit',
-  'memory',
-  '256MiB',
-  '-limit',
-  'map',
-  '512MiB',
   '-limit',
   'disk',
   '1GiB',

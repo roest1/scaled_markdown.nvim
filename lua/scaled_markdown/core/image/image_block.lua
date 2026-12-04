@@ -5,6 +5,7 @@ local image_placement_registry =
 local image_service = require 'scaled_markdown.core.image.image_service'
 local image_source = require 'scaled_markdown.core.image.image_source'
 local utf8_text = require 'scaled_markdown.core.text.utf8_text'
+local window_geometry = require 'scaled_markdown.core.render.window_geometry'
 
 local WHITESPACE_ONLY_PATTERN = '^%s*$'
 local HIDDEN_LINE = ''
@@ -19,6 +20,10 @@ local WINDOW_ROW_MARGIN = 2
 ---@field src? string
 ---@field width? string
 ---@field is_centered? boolean
+
+---@class ImageTextAreaProps
+---@field width integer
+---@field height integer
 
 ---@type [string, string][]
 local BLANK_VIRTUAL_LINE = {}
@@ -42,37 +47,54 @@ local function indent_width(line, block)
   return vim.fn.strdisplaywidth(line:sub(1, block.start_col))
 end
 
+-- Extmarks belong to the buffer, so a picture has one size in every window
+-- of this tab that shows it, and a window it does not fit leaves it out.
+-- Sized for the narrowest and shortest of them, it fits in all.
+---@param context_dto RenderContextProps<ModConfigProps>
+---@return ImageTextAreaProps
+local function shared_text_area(context_dto)
+  local area = {
+    width = context_dto.text_area_width,
+    height = vim.api.nvim_win_get_height(context_dto.win),
+  }
+  local tabpage = vim.api.nvim_win_get_tabpage(context_dto.win)
+  for _, win in ipairs(vim.fn.win_findbuf(context_dto.buf)) do
+    if vim.api.nvim_win_get_tabpage(win) == tabpage then
+      area.width = math.min(area.width, window_geometry.text_area_width(win))
+      area.height = math.min(area.height, vim.api.nvim_win_get_height(win))
+    end
+  end
+  return area
+end
+
 -- A line wider than the window wraps onto more screen rows, which the
 -- overlay that blanks it does not cover. Concealing its text keeps it on one
 -- row; without conceal the picture is not drawn.
 ---@param context_dto RenderContextProps<ModConfigProps>
+---@param area ImageTextAreaProps
 ---@param line string
 ---@return boolean? wraps
 ---@return boolean? can_unwrap
-local function check_wrap(context_dto, line)
+local function check_wrap(context_dto, area, line)
   local wo = vim.wo[context_dto.win]
   if not wo.wrap then return false, true end
-  if utf8_text.display_width(line) <= context_dto.text_area_width then
-    return false, true
-  end
+  if utf8_text.display_width(line) <= area.width then return false, true end
   return true, wo.conceallevel > 0
 end
 
 ---@param context_dto RenderContextProps<ModConfigProps>
+---@param area ImageTextAreaProps
 ---@param block ImageBlockProps
 ---@param indent integer
 ---@return ImageArtProps?
-local function request_art(context_dto, block, indent)
+local function request_art(context_dto, area, block, indent)
   local source = image_source.resolve(context_dto.buf, block.src)
   if not source then return nil end
-  local max_columns = math.max(1, context_dto.text_area_width - indent)
+  local max_columns = math.max(1, area.width - indent)
   local art = image_service.request {
     source = source,
     max_columns = max_columns,
-    max_rows = math.max(
-      1,
-      vim.api.nvim_win_get_height(context_dto.win) - WINDOW_ROW_MARGIN
-    ),
+    max_rows = math.max(1, area.height - WINDOW_ROW_MARGIN),
     width_columns = image_service.parse_width(block.width, max_columns),
   }
   return art or nil
@@ -98,10 +120,11 @@ function image_block.render(context_dto, block)
     return true
   end
   if not image_service.is_available() then return false end
-  local wraps, can_unwrap = check_wrap(context_dto, line)
+  local area = shared_text_area(context_dto)
+  local wraps, can_unwrap = check_wrap(context_dto, area, line)
   if not can_unwrap then return false end
   local indent = indent_width(line, block)
-  local art = request_art(context_dto, block, indent)
+  local art = request_art(context_dto, area, block, indent)
   if not art then return false end
   ---@type [string, string][][]
   local extra_lines = {}
@@ -109,10 +132,7 @@ function image_block.render(context_dto, block)
     extra_lines[line_index] = BLANK_VIRTUAL_LINE
   end
   local col_offset = block.is_centered
-      and math.max(
-        0,
-        math.floor((context_dto.text_area_width - art.columns) / 2)
-      )
+      and math.max(0, math.floor((area.width - art.columns) / 2))
     or nil
   local cover_width = math.max(
     utf8_text.display_width(line),

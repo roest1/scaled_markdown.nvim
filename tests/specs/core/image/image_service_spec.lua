@@ -4,6 +4,7 @@ local graphics_image_registry =
 local image_service = require 'scaled_markdown.core.image.image_service'
 local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local plugin_session = require 'helpers.plugin_session'
+local environment = require 'helpers.environment'
 local spec = require 'harness.spec'
 local terminal_capability =
   require 'scaled_markdown.core.terminal.terminal_capability'
@@ -185,5 +186,29 @@ spec.describe('image_service', function()
       'this terminal has sixel'
     )
     expect.falsy(image_service.is_available(), 'available')
+  end)
+  spec.it('converts a picture larger than 16 megapixels', function()
+    spec.skip_unless(environment.has_executable 'magick', 'needs ImageMagick')
+    local path = vim.fn.tempname() .. '.png'
+    local made = vim
+      .system({ 'magick', '-size', '5000x4000', 'gradient:red-blue', path })
+      :wait()
+    expect.equal(made.code, 0, 'test picture made')
+    plugin_session.start {
+      renderer = 'plain',
+      terminal = {
+        cell_width_pixels = CELL_WIDTH,
+        cell_height_pixels = CELL_HEIGHT,
+      },
+    }
+    image_service.clear_cache()
+    local art = convert {
+      source = { path = path, reader = 'png', version = '1' },
+      max_columns = MAX_COLUMNS,
+      max_rows = MAX_COLUMNS,
+    }
+    image_service.clear_cache()
+    vim.fn.delete(path)
+    expect.truthy(art, 'drawn')
   end)
 end)

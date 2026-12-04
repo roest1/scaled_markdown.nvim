@@ -197,6 +197,45 @@ spec.describe('image_block', function()
     )
   end)
 
+  spec.it('fits the narrowest and shortest window showing it', function()
+    ---@type ImageRequestProps?
+    local seen_request = nil
+    image_service.request = function(request)
+      seen_request = request
+      return ART
+    end
+    local buf = build_context({ LINE }).buf
+    local wide_win = vim.api.nvim_get_current_win()
+    vim.cmd 'vsplit'
+    local narrow_win = vim.api.nvim_get_current_win()
+    vim.cmd 'split'
+    local short_win = vim.api.nvim_get_current_win()
+    vim.api.nvim_win_set_width(narrow_win, 30)
+    vim.api.nvim_win_set_height(short_win, 6)
+    vim.api.nvim_set_current_win(wide_win)
+    local writer =
+      extmark_writer.new(buf, render_pipeline.namespace_id(), {}, 0)
+    local context_dto = render_context_builder.build(buf, wide_win, writer)
+    local narrow_width = vim.api.nvim_win_get_width(narrow_win)
+    local ok = render(context_dto)
+    vim.cmd 'only'
+    expect.truthy(ok, 'drawn')
+    expect.truthy(
+      context_dto.text_area_width > narrow_width,
+      'the current window is the wider one'
+    )
+    expect.equal(
+      seen_request and seen_request.max_columns,
+      narrow_width - START_COL,
+      'columns of the narrowest window'
+    )
+    expect.equal(
+      seen_request and seen_request.max_rows,
+      6 - 2,
+      'rows of the shortest window'
+    )
+  end)
+
   spec.it('shows the label while the picture is converting', function()
     image_service.request = function() return nil end
     expect.falsy(render(build_context { LINE }), 'drawn')
