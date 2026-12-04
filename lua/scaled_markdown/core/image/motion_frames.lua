@@ -6,6 +6,11 @@ local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local MAX_FRAMES = 300
 local VIDEO_FRAMES_PER_SECOND = 12
 local MAX_TOTAL_BYTES = 64 * 1024 * 1024
+-- An animated image is read whole, since each frame builds on the one before
+-- it, and ImageMagick holds about 23 bytes per pixel while it does: frames
+-- adding up to 48 megapixels (100 frames of 800x600) take about 1.1 GB.
+-- Larger animations stay still. Video frames are encoded one at a time.
+local MAX_ANIMATION_PIXELS = 48 * 1000 * 1000
 -- Browsers draw a GIF frame with no delay, or a delay of 0.01 s, at 0.1 s.
 local DEFAULT_DELAY_MS = 100
 local MIN_DECLARED_DELAY_CENTISECONDS = 2
@@ -14,6 +19,9 @@ local FRAME_FILES = 'frame-%04d.six'
 local FRAME_FILE_PATTERN = '^frame%-%d+%.six$'
 local SOURCE_FILES = 'src-%04d.png'
 local SOURCE_FILE_PATTERN = '^src%-%d+%.png$'
+-- mogrify keeps each source's name and changes its extension.
+local VIDEO_FRAME_FORMAT = 'six'
+local VIDEO_FRAME_FILE_PATTERN = '^src%-%d+%.six$'
 local DELAYS_FILE = 'delays.txt'
 local EXTRACTED_FRAME_READER = 'png'
 
@@ -93,7 +101,8 @@ local function collect(directory, is_video)
   ---@type string[]
   local frames = {}
   local total_bytes = 0
-  for _, path in ipairs(list_sorted(directory, FRAME_FILE_PATTERN)) do
+  local pattern = is_video and VIDEO_FRAME_FILE_PATTERN or FRAME_FILE_PATTERN
+  for _, path in ipairs(list_sorted(directory, pattern)) do
     local frame = read_file(path)
     if not frame then return nil end
     total_bytes = total_bytes + #frame
@@ -108,17 +117,9 @@ local function collect(directory, is_video)
 end
 
 ---@param props MotionEncodeProps
----@param directory string
----@param inputs string[]
 ---@return string[]
-local function build_sixel_command(props, directory, inputs)
-  ---@type string[]
-  local command = { props.magick }
-  vim.list_extend(command, magick_limits.ARGUMENTS)
-  vim.list_extend(command, { '-background', props.background })
-  vim.list_extend(command, inputs)
-  vim.list_extend(command, {
-    '-coalesce',
+local function build_frame_options(props)
+  return {
     '-alpha',
     'remove',
     '-alpha',
@@ -127,20 +128,90 @@ local function build_sixel_command(props, directory, inputs)
     ('%dx%d!'):format(props.width, props.height),
     '-colors',
     SIXEL_COLORS,
-  })
-  if not props.is_video then
-    vim.list_extend(command, {
-      '-format',
-      '%T\n',
-      '-write',
-      'info:' .. vim.fs.joinpath(directory, DELAYS_FILE),
-    })
-  end
+  }
+end
+
+---@param props MotionEncodeProps
+---@return string
+local function animation_input(props)
+  return ('%s:%s[0-%d]'):format(props.reader, props.path, MAX_FRAMES - 1)
+end
+
+---@param props MotionEncodeProps
+---@return string[]
+local function build_measure_command(props)
+  ---@type string[]
+  local command = { props.magick, 'identify' }
+  vim.list_extend(command, magick_limits.ARGUMENTS)
+  vim.list_extend(
+    command,
+    { '-ping', '-format', '%W %H\n', animation_input(props) }
+  )
+  return command
+end
+
+-- Whole animation in one process: -coalesce needs every frame.
+---@param props MotionEncodeProps
+---@param directory string
+---@return string[]
+local function build_animation_command(props, directory)
+  ---@type string[]
+  local command = { props.magick }
+  vim.list_extend(command, magick_limits.ARGUMENTS)
   vim.list_extend(command, {
+    '-background',
+    props.background,
+    animation_input(props),
+    '-coalesce',
+  })
+  vim.list_extend(command, build_frame_options(props))
+  vim.list_extend(command, {
+    '-format',
+    '%T\n',
+    '-write',
+    'info:' .. vim.fs.joinpath(directory, DELAYS_FILE),
     '+adjoin',
     'sixel:' .. vim.fs.joinpath(directory, FRAME_FILES),
   })
   return command
+end
+
+-- One frame at a time, so memory stays at about one frame however long the
+-- video is.
+---@param props MotionEncodeProps
+---@param directory string
+---@param sources string[]
+---@return string[]
+local function build_video_command(props, directory, sources)
+  ---@type string[]
+  local command = { props.magick, 'mogrify' }
+  vim.list_extend(command, magick_limits.ARGUMENTS)
+  vim.list_extend(command, { '-background', props.background })
+  vim.list_extend(command, build_frame_options(props))
+  vim.list_extend(command, {
+    '-path',
+    directory,
+    '-format',
+    VIDEO_FRAME_FORMAT,
+  })
+  for _, source in ipairs(sources) do
+    command[#command + 1] = EXTRACTED_FRAME_READER .. ':' .. source
+  end
+  return command
+end
+
+-- The pixels of every frame the animation would decode, or nil when they
+-- cannot be read.
+---@param output string
+---@return integer?
+local function sum_pixels(output)
+  local total = 0
+  local found = false
+  for width, height in output:gmatch '(%d+) (%d+)' do
+    total = total + tonumber(width) * tonumber(height)
+    found = true
+  end
+  return found and total or nil
 end
 
 ---@param props MotionEncodeProps
@@ -183,10 +254,10 @@ function motion_frames.encode(props, on_done)
     vim.fn.delete(directory, 'rf')
     on_done(motion)
   end
-  ---@param inputs string[]
-  local function encode_sixel(inputs)
+  ---@param command string[]
+  local function encode_sixel(command)
     process_runner.run_async(
-      build_sixel_command(props, directory, inputs),
+      command,
       { text = false, timeout = magick_limits.TIMEOUT_MS },
       vim.schedule_wrap(
         ---@param result vim.SystemCompleted
@@ -197,9 +268,21 @@ function motion_frames.encode(props, on_done)
     )
   end
   if not props.is_video then
-    encode_sixel {
-      ('%s:%s[0-%d]'):format(props.reader, props.path, MAX_FRAMES - 1),
-    }
+    process_runner.run_async(
+      build_measure_command(props),
+      { text = true, timeout = magick_limits.TIMEOUT_MS },
+      vim.schedule_wrap(
+        ---@param result vim.SystemCompleted
+        function(result)
+          local pixels = result.code == 0 and sum_pixels(result.stdout or '')
+          if not pixels or pixels > MAX_ANIMATION_PIXELS then
+            finish(nil)
+            return
+          end
+          encode_sixel(build_animation_command(props, directory))
+        end
+      )
+    )
     return
   end
   process_runner.run_async(
@@ -213,11 +296,7 @@ function motion_frames.encode(props, on_done)
           finish(nil)
           return
         end
-        encode_sixel(vim.tbl_map(
-          ---@param source string
-          function(source) return EXTRACTED_FRAME_READER .. ':' .. source end,
-          sources
-        ))
+        encode_sixel(build_video_command(props, directory, sources))
       end
     )
   )
