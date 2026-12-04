@@ -72,12 +72,13 @@ function positioned_image_painter.build_output(screen_placements)
   local parts = { SYNCHRONIZED_OUTPUT_START, SAVE_CURSOR }
   for _, screen_placement in ipairs(screen_placements) do
     local image = graphics_image_registry.positioned(screen_placement.image_id)
-    local payload = image
-      and (
-        screen_placement.strip
-          and (image.strips or {})[screen_placement.strip]
-        or image.payload
-      )
+    ---@type string?
+    local payload = nil
+    if image and screen_placement.strip then
+      payload = (image.strips or {})[screen_placement.strip]
+    elseif image then
+      payload = image.payload
+    end
     if payload then
       parts[#parts + 1] = MOVE_CURSOR_FORMAT:format(
         screen_placement.screen_row,

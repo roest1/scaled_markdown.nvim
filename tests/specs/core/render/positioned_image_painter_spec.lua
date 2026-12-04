@@ -95,6 +95,14 @@ spec.describe('positioned image painter', function()
     expect.deep_equal(screen_image_geometry.collect(), {}, 'off screen')
   end)
 
+  spec.it('skips placements inside a closed fold', function()
+    place_image(3)
+    vim.wo.foldmethod = 'manual'
+    vim.cmd '3,6fold'
+    expect.deep_equal(screen_image_geometry.collect(), {}, 'folded')
+    vim.cmd 'normal! zE'
+  end)
+
   spec.it('skips placements that would reach the last screen rows', function()
     local last_text_row = vim.fn.line 'w$' - 1
     place_image(last_text_row)

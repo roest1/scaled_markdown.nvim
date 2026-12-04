@@ -4,10 +4,27 @@ local FRAGMENT_PATTERN = '[#?].*$'
 local PERCENT_ESCAPE_PATTERN = '%%(%x%x)'
 local REPOSITORY_ROOT_MARKER = '.git'
 local FILE_TYPE = 'file'
+local VERSION_FORMAT = '%d.%09d:%d'
+
+-- The ImageMagick reader for each file extension that is drawn. The reader is
+-- named on the command line, so a file is only ever read as the format its
+-- extension says, never as one ImageMagick guesses from its content.
+---@type table<string, string>
+local READER_BY_EXTENSION = {
+  png = 'png',
+  jpg = 'jpeg',
+  jpeg = 'jpeg',
+  gif = 'gif',
+  webp = 'webp',
+  bmp = 'bmp',
+  svg = 'rsvg',
+  svgz = 'svgz',
+}
 
 ---@class ImageSourceProps
 ---@field path string
----@field modified_seconds integer
+---@field reader string
+---@field version string
 
 ---@type table<string, string>
 local THEME_BY_FRAGMENT = {
@@ -67,11 +84,16 @@ function image_source.resolve(buf, src)
   local cleaned = clean(src)
   if cleaned == '' or cleaned:match(URL_SCHEME_PATTERN) then return nil end
   local path = to_absolute(buf, cleaned)
-  local stat = path and vim.uv.fs_stat(path)
+  local reader = path
+    and READER_BY_EXTENSION[vim.fn.fnamemodify(path, ':e'):lower()]
+  local stat = reader and vim.uv.fs_stat(path --[[@as string]])
   if not stat or stat.type ~= FILE_TYPE then return nil end
   return {
     path = path --[[@as string]],
-    modified_seconds = stat.mtime.sec,
+    reader = reader --[[@as string]],
+    -- Nanoseconds and size too: a file rewritten within the same second
+    -- must not keep its old picture.
+    version = VERSION_FORMAT:format(stat.mtime.sec, stat.mtime.nsec, stat.size),
   }
 end
 

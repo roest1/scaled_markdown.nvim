@@ -73,6 +73,31 @@ spec.describe('image_source', function()
     vim.o.background = background
   end)
 
+  spec.it('resolves only extensions it has a reader for', function()
+    vim.fn.writefile({ 'x' }, directory .. '/images/notes.txt')
+    vim.fn.writefile({ 'x' }, directory .. '/images/logo.SVG')
+    expect.is_nil(image_source.resolve(buf, 'images/notes.txt'), 'text file')
+    local source = image_source.resolve(buf, 'images/logo.SVG')
+    expect.equal(source and source.reader, 'rsvg', 'svg reader')
+    expect.equal(
+      (image_source.resolve(buf, 'images/' .. IMAGE_NAME) or {}).reader,
+      'png',
+      'png reader'
+    )
+  end)
+
+  spec.it('gives a rewritten file a new version within the second', function()
+    local path = directory .. '/images/' .. IMAGE_NAME
+    local before = image_source.resolve(buf, 'images/' .. IMAGE_NAME)
+    vim.fn.writefile({ 'a longer png' }, path)
+    local after = image_source.resolve(buf, 'images/' .. IMAGE_NAME)
+    expect.not_equal(
+      after and after.version,
+      before and before.version,
+      'version'
+    )
+  end)
+
   spec.it('does not resolve a missing file or a directory', function()
     expect.is_nil(image_source.resolve(buf, 'images/dog.png'), 'missing')
     expect.is_nil(image_source.resolve(buf, 'images'), 'directory')

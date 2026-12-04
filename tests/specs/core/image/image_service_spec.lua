@@ -1,5 +1,8 @@
 local expect = require 'harness.assertions'
+local graphics_image_registry =
+  require 'scaled_markdown.core.text_art.graphics_image_registry'
 local image_service = require 'scaled_markdown.core.image.image_service'
+local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local plugin_session = require 'helpers.plugin_session'
 local spec = require 'harness.spec'
 local terminal_capability =
@@ -11,6 +14,70 @@ local CELL_WIDTH = 10
 local CELL_HEIGHT = 20
 local IMAGE_WIDTH = 40
 local IMAGE_HEIGHT = 30
+local CACHE_CAPACITY = 64
+local FAKE_PAYLOAD = '\27P0;1;0q"1;1;40;20'
+local SIXEL_TARGET_PATTERN = '^sixel:(.*)/whole%.six$'
+
+---@type string[][]
+local commands = {}
+
+-- Stands in for ImageMagick: writes a 40x20 pixel picture where the command
+-- asks for it, and records the command.
+---@param command string[]
+---@param _ vim.SystemOpts
+---@param on_exit fun(result: vim.SystemCompleted)
+local function fake_run_async(command, _, on_exit)
+  commands[#commands + 1] = command
+  for _, argument in ipairs(command) do
+    local directory = argument:match(SIXEL_TARGET_PATTERN)
+    if directory then
+      local file = assert(io.open(directory .. '/whole.six', 'wb'))
+      file:write(FAKE_PAYLOAD)
+      file:close()
+    end
+  end
+  on_exit { code = 0, signal = 0 }
+end
+
+---@param max_columns integer
+---@return ImageRequestProps
+local function fake_request(max_columns)
+  return {
+    source = { path = '/cat.png', reader = 'png', version = '1' },
+    max_columns = max_columns,
+    max_rows = MAX_COLUMNS,
+  }
+end
+
+---@param request ImageRequestProps
+---@return ImageArtProps|false|nil
+local function convert(request)
+  image_service.request(request)
+  vim.wait(
+    CONVERSION_WAIT_MS,
+    function() return image_service.request(request) ~= nil end
+  )
+  return image_service.request(request)
+end
+
+---@param callback fun()
+local function with_fake_magick(callback)
+  local original_run_async = process_runner.run_async
+  process_runner.run_async = fake_run_async
+  commands = {}
+  plugin_session.start {
+    renderer = 'plain',
+    terminal = {
+      cell_width_pixels = CELL_WIDTH,
+      cell_height_pixels = CELL_HEIGHT,
+    },
+  }
+  image_service.clear_cache()
+  local ok, err = pcall(callback)
+  process_runner.run_async = original_run_async
+  image_service.clear_cache()
+  if not ok then error(err, 0) end
+end
 
 spec.describe('image_service', function()
   spec.it('converts css pixel widths at ten pixels per column', function()
@@ -56,7 +123,7 @@ spec.describe('image_service', function()
       :wait()
     ---@type ImageRequestProps
     local request = {
-      source = { path = path, modified_seconds = 0 },
+      source = { path = path, reader = 'png', version = '0' },
       max_columns = MAX_COLUMNS,
       max_rows = MAX_COLUMNS,
     }
@@ -74,6 +141,41 @@ spec.describe('image_service', function()
       math.ceil(IMAGE_HEIGHT / CELL_HEIGHT),
       'rows'
     )
+  end)
+
+  spec.it('reads a file only as its format, with resource limits', function()
+    with_fake_magick(function()
+      convert(fake_request(MAX_COLUMNS))
+      local command = commands[1] or {}
+      expect.contains(command, 'png:/cat.png[0]', 'forced reader')
+      expect.contains(command, '-limit', 'resource limits')
+    end)
+  end)
+
+  spec.it('converts again once the registry released its picture', function()
+    with_fake_magick(function()
+      local request = fake_request(MAX_COLUMNS)
+      expect.truthy(convert(request), 'converted')
+      graphics_image_registry.release_all()
+      expect.is_nil(image_service.request(request), 'pending again')
+      expect.truthy(convert(request), 'converted again')
+    end)
+  end)
+
+  spec.it('evicts the least recently used pictures', function()
+    with_fake_magick(function()
+      local first = fake_request(1)
+      convert(first)
+      for max_columns = 2, CACHE_CAPACITY + 5 do
+        convert(fake_request(max_columns))
+        -- Keep the first picture in use.
+        image_service.request(first)
+      end
+      local count = image_service.cache_usage()
+      expect.equal(count, CACHE_CAPACITY, 'cached pictures')
+      expect.truthy(image_service.request(first), 'recently used kept')
+      expect.is_nil(image_service.request(fake_request(2)), 'oldest evicted')
+    end)
   end)
 
   spec.it('needs a sixel terminal', function()

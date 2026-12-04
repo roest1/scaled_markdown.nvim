@@ -17,7 +17,8 @@ local LINE = '  ![A cat](cat.png)'
 local START_COL = 2
 local END_COL = #LINE
 ---@type ImageArtProps
-local ART = { positioned_image_id = 7, columns = 30, rows = 4 }
+local ART = { positioned_image_id = 7, columns = 30, rows = 4, byte_count = 0 }
+local TAB_WIDTH = 8
 
 local original = {
   is_available = image_service.is_available,
@@ -61,7 +62,7 @@ spec.describe('image_block', function()
     image_service.is_available = function() return true end
     image_service.request = function() return ART end
     image_source.resolve = function()
-      return { path = '/cat.png', modified_seconds = 0 }
+      return { path = '/cat.png', reader = 'png', version = '0' }
     end
   end)
 
@@ -123,6 +124,76 @@ spec.describe('image_block', function()
       extmark_reader.list(context_dto.buf)[1].details.conceal_lines,
       '',
       'line hidden'
+    )
+  end)
+
+  spec.it('measures a tab indent in screen columns', function()
+    ---@type ImageRequestProps?
+    local seen_request = nil
+    image_service.request = function(request)
+      seen_request = request
+      return ART
+    end
+    local line = '\t![A cat](cat.png)'
+    local context_dto = build_context { line }
+    vim.bo[context_dto.buf].tabstop = TAB_WIDTH
+    expect.truthy(
+      image_block.render(context_dto, {
+        row = 0,
+        start_col = 1,
+        end_col = #line,
+        src = 'cat.png',
+      }),
+      'drawn'
+    )
+    expect.equal(
+      seen_request and seen_request.max_columns,
+      context_dto.text_area_width - TAB_WIDTH,
+      'room after the tab'
+    )
+    local extmark = extmark_reader.list(context_dto.buf)[1]
+    expect.equal(
+      vim.fn.strdisplaywidth(extmark_reader.virt_text_string(extmark.details)),
+      TAB_WIDTH + ART.columns,
+      'covered width'
+    )
+  end)
+
+  spec.it('conceals a line that would wrap so it takes one row', function()
+    local line = '<img src="cat.png" alt="' .. string.rep('a', 200) .. '">'
+    local context_dto = build_context { line }
+    vim.wo[context_dto.win].wrap = true
+    vim.wo[context_dto.win].conceallevel = 2
+    expect.truthy(
+      image_block.render(context_dto, {
+        row = 0,
+        start_col = 0,
+        end_col = #line,
+        src = 'cat.png',
+      }),
+      'drawn'
+    )
+    local concealed = vim.tbl_filter(
+      function(extmark) return extmark.details.conceal == '' end,
+      extmark_reader.list(context_dto.buf)
+    )
+    expect.equal(#concealed, 1, 'text concealed')
+    expect.equal(concealed[1].details.end_col, #line, 'whole line')
+  end)
+
+  spec.it('keeps the label of a wrapping line without conceal', function()
+    local line = '<img src="cat.png" alt="' .. string.rep('a', 200) .. '">'
+    local context_dto = build_context { line }
+    vim.wo[context_dto.win].wrap = true
+    vim.wo[context_dto.win].conceallevel = 0
+    expect.falsy(
+      image_block.render(context_dto, {
+        row = 0,
+        start_col = 0,
+        end_col = #line,
+        src = 'cat.png',
+      }),
+      'drawn'
     )
   end)
 

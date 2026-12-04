@@ -150,6 +150,13 @@ end
 ---@return integer? top
 ---@return integer? left
 local function locate(win, placement, window_rect)
+  -- For a line inside a closed fold, screenpos gives the fold line's row, and
+  -- the picture would be painted over the fold and the lines below it.
+  local fold_start = vim.api.nvim_win_call(
+    win,
+    function() return vim.fn.foldclosed(placement.row + 1) end
+  )
+  if fold_start ~= -1 then return nil end
   local position = vim.fn.screenpos(win, placement.row + 1, placement.col + 1)
   if position.row > 0 then
     local left = placement.col_offset

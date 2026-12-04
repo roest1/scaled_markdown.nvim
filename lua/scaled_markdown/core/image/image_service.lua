@@ -18,8 +18,41 @@ local CSS_PIXELS_PER_COLUMN = 10
 -- so they stay sharp when a width attribute enlarges them.
 local VECTOR_DENSITY = '288'
 ---@type table<string, boolean>
-local VECTOR_EXTENSIONS = { svg = true, svgz = true }
+local VECTOR_READERS = { rsvg = true, svgz = true }
 local FIRST_FRAME_SUFFIX = '[0]'
+-- Any file a document points at gets converted, including files from a
+-- repository you just cloned, so ImageMagick runs with limits: a small file
+-- that declares a huge picture fails instead of taking memory and disk.
+---@type string[]
+local RESOURCE_LIMITS = {
+  '-limit',
+  'memory',
+  '256MiB',
+  '-limit',
+  'map',
+  '512MiB',
+  '-limit',
+  'disk',
+  '1GiB',
+  '-limit',
+  'width',
+  '16KP',
+  '-limit',
+  'height',
+  '16KP',
+  '-limit',
+  'area',
+  '128MP',
+  '-limit',
+  'time',
+  '60',
+}
+local CONVERSION_TIMEOUT_MS = 60000
+-- Pictures are kept as sixel, often a few MB each, and a window resize asks
+-- for every visible one again at its new size. The least recently used go
+-- first once either limit is passed.
+local CACHE_CAPACITY = 64
+local CACHE_BYTE_BUDGET = 128 * 1024 * 1024
 local WHOLE_IMAGE_FILE = 'whole.six'
 local STRIP_FILES = 'strip-%04d.six'
 local STRIP_FILE_PATTERN = '^strip%-%d+%.six$'
@@ -35,6 +68,7 @@ local FAILED_RESULT = false
 ---@field positioned_image_id integer
 ---@field columns integer
 ---@field rows integer
+---@field byte_count integer
 
 ---@class ImageRequestProps
 ---@field source ImageSourceProps
@@ -47,6 +81,11 @@ local image_service = {}
 
 ---@type table<string, ImageArtProps|false>
 local cached_art_by_key = {}
+---@type table<string, integer>
+local last_use_by_key = {}
+local use_counter = 0
+local cached_count = 0
+local cached_bytes = 0
 ---@type table<string, boolean>
 local pending_keys = {}
 ---@type (fun())?
@@ -97,7 +136,8 @@ local function build_command(request, cell_size, directory)
   if not request.width_columns then geometry = geometry .. '>' end
   ---@type string[]
   local command = { images_config().command }
-  if VECTOR_EXTENSIONS[(vim.fn.fnamemodify(path, ':e')):lower()] then
+  vim.list_extend(command, RESOURCE_LIMITS)
+  if VECTOR_READERS[request.source.reader] then
     vim.list_extend(command, { '-density', VECTOR_DENSITY })
   end
   -- Flatten onto the color of the cells around the image, as the heading
@@ -106,7 +146,7 @@ local function build_command(request, cell_size, directory)
   vim.list_extend(command, {
     '-background',
     terminal_image_background.resolve(),
-    path .. FIRST_FRAME_SUFFIX,
+    request.source.reader .. ':' .. path .. FIRST_FRAME_SUFFIX,
     '-flatten',
     '-resize',
     geometry,
@@ -160,6 +200,10 @@ local function register(directory, cell_size)
   local columns = math.ceil(tonumber(width) / cell_size.width)
   local rows = math.ceil(tonumber(height) / cell_size.height)
   local strips = read_strips(directory)
+  local byte_count = #payload --[[@as string]]
+  for _, strip in ipairs(strips) do
+    byte_count = byte_count + #strip
+  end
   return {
     positioned_image_id = graphics_image_registry.register_positioned(
       payload --[[@as string]],
@@ -169,15 +213,54 @@ local function register(directory, cell_size)
     ),
     columns = columns,
     rows = rows,
+    byte_count = byte_count,
   }
+end
+
+---@param key string
+local function mark_used(key)
+  use_counter = use_counter + 1
+  last_use_by_key[key] = use_counter
+end
+
+---@param key string
+local function forget(key)
+  local art = cached_art_by_key[key]
+  if art == nil then return end
+  if art then
+    graphics_image_registry.release(art)
+    cached_bytes = cached_bytes - art.byte_count
+  end
+  cached_art_by_key[key] = nil
+  last_use_by_key[key] = nil
+  cached_count = cached_count - 1
+end
+
+---@param kept_key string
+local function evict_over_budget(kept_key)
+  while cached_count > CACHE_CAPACITY or cached_bytes > CACHE_BYTE_BUDGET do
+    ---@type string?
+    local oldest_key = nil
+    local oldest_use = math.huge
+    for key, last_use in pairs(last_use_by_key) do
+      if key ~= kept_key and last_use < oldest_use then
+        oldest_key, oldest_use = key, last_use
+      end
+    end
+    if not oldest_key then return end
+    forget(oldest_key)
+  end
 end
 
 ---@param key string
 ---@param art ImageArtProps|false
 local function store(key, art)
-  local previous_art = cached_art_by_key[key]
-  if previous_art then graphics_image_registry.release(previous_art) end
+  forget(key)
   cached_art_by_key[key] = art
+  cached_count = cached_count + 1
+  if art then cached_bytes = cached_bytes + art.byte_count end
+  mark_used(key)
+  evict_over_budget(key)
 end
 
 ---@param key string
@@ -189,7 +272,7 @@ local function start(key, request, cell_size)
   vim.fn.mkdir(directory, 'p')
   process_runner.run_async(
     build_command(request, cell_size, directory),
-    { text = false },
+    { text = false, timeout = CONVERSION_TIMEOUT_MS },
     ---@param result vim.SystemCompleted
     function(result)
       vim.schedule(function()
@@ -213,7 +296,7 @@ function image_service.request(request)
   local cell_size = terminal_cell_size.resolve()
   local key = table.concat({
     request.source.path,
-    request.source.modified_seconds,
+    request.source.version,
     request.max_columns,
     request.max_rows,
     request.width_columns or '',
@@ -221,8 +304,21 @@ function image_service.request(request)
     cell_size.height,
     terminal_image_background.resolve(),
   }, KEY_SEPARATOR)
+  ---@type ImageArtProps|false|nil
   local cached_art = cached_art_by_key[key]
-  if cached_art ~= nil then return cached_art end
+  -- A picture released from the registry behind this cache's back (the
+  -- refresh and renderer commands release every image) is converted again.
+  if
+    cached_art
+    and not graphics_image_registry.positioned(cached_art.positioned_image_id)
+  then
+    forget(key)
+    cached_art = nil
+  end
+  if cached_art ~= nil then
+    mark_used(key)
+    return cached_art
+  end
   if not pending_keys[key] then start(key, request, cell_size) end
   return PENDING_RESULT
 end
@@ -231,10 +327,13 @@ end
 function image_service.set_ready_listener(listener) ready_listener = listener end
 
 function image_service.clear_cache()
-  for _, art in pairs(cached_art_by_key) do
-    if art then graphics_image_registry.release(art) end
+  for key in pairs(cached_art_by_key) do
+    forget(key)
   end
-  cached_art_by_key = {}
 end
+
+---@return integer count
+---@return integer bytes
+function image_service.cache_usage() return cached_count, cached_bytes end
 
 return image_service
