@@ -17,6 +17,7 @@ local OVERDRAWING_MODE_PREFIXES = { c = true, r = true }
 ---@field loop boolean
 ---@field index integer
 ---@field due_ms number
+---@field is_complete boolean
 
 ---@class animation_player
 local animation_player = {}
@@ -45,7 +46,26 @@ end
 ---@param animation AnimationProps
 ---@return boolean
 local function is_finished(animation)
-  return not animation.loop and animation.index == #animation.frames
+  return not animation.loop
+    and animation.is_complete
+    and animation.index == #animation.frames
+end
+
+---@param animation AnimationProps
+---@return boolean
+local function is_waiting_for_frames(animation)
+  return not animation.is_complete and animation.index == #animation.frames
+end
+
+---@param delays_ms integer[]
+---@return integer[]
+local function clamp_delays(delays_ms)
+  ---@type integer[]
+  local delays = {}
+  for index = 1, #delays_ms do
+    delays[index] = math.max(MIN_FRAME_DELAY_MS, delays_ms[index])
+  end
+  return delays
 end
 
 ---@param placement ScreenImagePlacementProps
@@ -87,6 +107,7 @@ local function tick()
       has_running = true
       if is_due_by_image_id[placement.image_id] == nil then
         is_due_by_image_id[placement.image_id] = now >= animation.due_ms
+          and not is_waiting_for_frames(animation)
       end
       has_due = has_due or is_due_by_image_id[placement.image_id]
     end
@@ -131,21 +152,46 @@ end
 ---@param frames string[]
 ---@param delays_ms integer[]
 ---@param loop boolean
-function animation_player.register(image_id, frames, delays_ms, loop)
-  if #frames < 2 then return end
-  ---@type integer[]
-  local delays = {}
-  for index = 1, #frames do
-    delays[index] = math.max(MIN_FRAME_DELAY_MS, delays_ms[index] or 0)
-  end
+---@param is_complete boolean
+function animation_player.register(
+  image_id,
+  frames,
+  delays_ms,
+  loop,
+  is_complete
+)
+  if #frames < 2 and is_complete then return end
+  local delays = clamp_delays(delays_ms)
   animations_by_image_id[image_id] = {
-    frames = frames,
+    frames = vim.list_slice(frames),
     delays_ms = delays,
     loop = loop,
     index = 1,
     due_ms = vim.uv.now() + delays[1],
+    is_complete = is_complete,
   }
   show_frame(image_id, frames[1])
+  positioned_image_painter.request_repaint()
+end
+
+---@param image_id integer
+---@param frames string[]
+---@param delays_ms integer[]
+---@param is_complete boolean
+function animation_player.append(image_id, frames, delays_ms, is_complete)
+  local animation = animations_by_image_id[image_id]
+  if not animation then return end
+  vim.list_extend(animation.frames, frames)
+  vim.list_extend(animation.delays_ms, clamp_delays(delays_ms))
+  animation.is_complete = is_complete
+end
+
+---@param image_id integer
+function animation_player.stop(image_id)
+  local animation = animations_by_image_id[image_id]
+  if not animation then return end
+  animations_by_image_id[image_id] = nil
+  show_frame(image_id, animation.frames[1])
   positioned_image_painter.request_repaint()
 end
 

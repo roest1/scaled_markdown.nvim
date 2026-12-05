@@ -20,6 +20,7 @@ local function register_animation()
     image_id,
     { 'one', 'two', 'three' },
     { FRAME_DELAY_MS, FRAME_DELAY_MS, FRAME_DELAY_MS },
+    true,
     true
   )
   return image_id
@@ -127,7 +128,8 @@ spec.describe('animation_player', function()
       image_id,
       { 'one', 'two' },
       { FRAME_DELAY_MS, FRAME_DELAY_MS },
-      false
+      false,
+      true
     )
     paint {
       { screen_row = 1, screen_col = 1, image_id = image_id },
@@ -139,5 +141,46 @@ spec.describe('animation_player', function()
       'two',
       'last frame'
     )
+  end)
+
+  spec.it('waits on the last converted frame until more arrive', function()
+    local sent = capture_sent()
+    local image_id = graphics_image_registry.register_positioned('poster', 4, 2)
+    animation_player.register(
+      image_id,
+      { 'one', 'two' },
+      { FRAME_DELAY_MS, FRAME_DELAY_MS },
+      true,
+      false
+    )
+    paint { { screen_row = 1, screen_col = 1, image_id = image_id } }
+    vim.wait(FRAME_DELAY_MS * 6, function() return false end)
+    expect.equal(#sent, 1, 'one step, then waiting')
+    expect.equal(
+      graphics_image_registry.positioned(image_id).payload,
+      'two',
+      'held on the last converted frame'
+    )
+    animation_player.append(image_id, { 'three' }, { FRAME_DELAY_MS }, true)
+    vim.wait(WAIT_MS, function() return #sent > 1 end)
+    expect.equal(
+      graphics_image_registry.positioned(image_id).payload,
+      'three',
+      'plays on once frames arrive'
+    )
+  end)
+
+  spec.it('goes back to the first frame when stopped', function()
+    local image_id = register_animation()
+    paint { { screen_row = 1, screen_col = 1, image_id = image_id } }
+    local sent = capture_sent()
+    vim.wait(WAIT_MS, function() return #sent > 0 end)
+    animation_player.stop(image_id)
+    expect.equal(
+      graphics_image_registry.positioned(image_id).payload,
+      'one',
+      'first frame'
+    )
+    expect.falsy(animation_player.is_animated(image_id), 'no longer playing')
   end)
 end)

@@ -1,6 +1,7 @@
 local expect = require 'harness.assertions'
 local motion_frames = require 'scaled_markdown.core.image.motion_frames'
 local spec = require 'harness.spec'
+local stub = require 'harness.stub'
 
 local WAIT_MS = 10000
 local WIDTH = 24
@@ -9,18 +10,59 @@ local VIDEO_FRAMES = 12
 local VIDEO_FRAME_MS = 83
 local HUGE_CANVAS = '5000x5000+0+0'
 
+---@class MotionEncodeOutcomeProps
+---@field updates MotionFramesProps[]
+---@field failure? string
+
 ---@param props MotionEncodeProps
 ---@return MotionFramesProps?
+---@return MotionEncodeOutcomeProps
 local function encode(props)
-  ---@type MotionFramesProps?
-  local motion
+  ---@type MotionEncodeOutcomeProps
+  local outcome = { updates = {} }
   local is_done = false
-  motion_frames.encode(props, function(result)
-    motion = result
-    is_done = true
+  motion_frames.encode(props, function(update, failure)
+    if not update then
+      outcome.failure = failure
+      is_done = true
+      return false
+    end
+    outcome.updates[#outcome.updates + 1] = update
+    is_done = update.is_complete
+    return true
   end)
   vim.wait(WAIT_MS, function() return is_done end)
-  return motion
+  if #outcome.updates == 0 or outcome.failure then return nil, outcome end
+  ---@type MotionFramesProps
+  local motion = { frames = {}, delays_ms = {}, is_complete = false }
+  for _, update in ipairs(outcome.updates) do
+    vim.list_extend(motion.frames, update.frames)
+    vim.list_extend(motion.delays_ms, update.delays_ms)
+    motion.is_complete = update.is_complete
+  end
+  return motion, outcome
+end
+
+---@param path string
+---@param seconds integer
+---@return vim.SystemCompleted
+local function make_video(path, seconds)
+  return vim
+    .system({
+      'ffmpeg',
+      '-v',
+      'error',
+      '-f',
+      'lavfi',
+      '-i',
+      'testsrc=size=64x48:rate=12',
+      '-t',
+      tostring(seconds),
+      '-pix_fmt',
+      'yuv420p',
+      path,
+    })
+    :wait()
 end
 
 ---@param path string
@@ -57,23 +99,7 @@ spec.describe('motion_frames', function()
         path,
       })
       :wait()
-    ---@type MotionFramesProps?
-    local motion
-    local is_done = false
-    motion_frames.encode({
-      path = path,
-      reader = 'gif',
-      is_video = false,
-      width = WIDTH,
-      height = HEIGHT,
-      background = '#000000',
-      magick = 'magick',
-      ffmpeg = 'ffmpeg',
-    }, function(result)
-      motion = result
-      is_done = true
-    end)
-    vim.wait(WAIT_MS, function() return is_done end)
+    local motion = encode(encode_props(path, 'gif', false))
     vim.fn.delete(path)
     expect.truthy(motion, 'encoded')
     expect.equal(motion and #motion.frames, 3, 'frames')
@@ -85,32 +111,19 @@ spec.describe('motion_frames', function()
     )
   end)
 
-  spec.it('encodes each frame of a video, one at a time', function()
+  spec.it('delivers the frames of a video in order, batch by batch', function()
     spec.skip_unless(
       vim.fn.executable 'magick' == 1 and vim.fn.executable 'ffmpeg' == 1,
       'magick or ffmpeg is not installed'
     )
+    stub.replace(vim.uv, 'available_parallelism', function() return 1 end)
     local path = vim.fn.tempname() .. '.mp4'
-    local made = vim
-      .system({
-        'ffmpeg',
-        '-v',
-        'error',
-        '-f',
-        'lavfi',
-        '-i',
-        'testsrc=size=64x48:rate=12',
-        '-t',
-        '1',
-        '-pix_fmt',
-        'yuv420p',
-        path,
-      })
-      :wait()
-    expect.equal(made.code, 0, 'test video made')
-    local motion = encode(encode_props(path, 'mov', true))
+    expect.equal(make_video(path, 1).code, 0, 'test video made')
+    local motion, outcome = encode(encode_props(path, 'mov', true))
     vim.fn.delete(path)
     expect.truthy(motion, 'encoded')
+    expect.equal(#outcome.updates, 2, 'one update per batch')
+    expect.falsy(outcome.updates[1].is_complete, 'first batch before the rest')
     expect.equal(motion and #motion.frames, VIDEO_FRAMES, 'frames')
     expect.equal(motion and motion.delays_ms[1], VIDEO_FRAME_MS, 'delay')
     expect.matches(
@@ -145,5 +158,21 @@ spec.describe('motion_frames', function()
     vim.fn.delete(path)
     expect.is_nil(motion, 'stays still')
     expect.truthy(elapsed_ms < WAIT_MS, 'answered')
+  end)
+
+  spec.it('names the reason when a video cannot be read', function()
+    spec.skip_unless(
+      vim.fn.executable 'magick' == 1 and vim.fn.executable 'ffmpeg' == 1,
+      'magick or ffmpeg is not installed'
+    )
+    local path = vim.fn.tempname() .. '.mp4'
+    vim.fn.writefile({ 'not a video' }, path)
+    local motion, outcome = encode(encode_props(path, 'mov', true))
+    vim.fn.delete(path)
+    expect.is_nil(motion, 'stays still')
+    expect.truthy(
+      outcome.failure and outcome.failure ~= '',
+      'a reason for the warning'
+    )
   end)
 end)

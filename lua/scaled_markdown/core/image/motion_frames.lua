@@ -1,3 +1,5 @@
+local conversion_warning =
+  require 'scaled_markdown.core.image.conversion_warning'
 local magick_limits = require 'scaled_markdown.core.image.magick_limits'
 local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 
@@ -13,8 +15,11 @@ local FRAME_FILE_PATTERN = '^frame%-%d+%.six$'
 local SOURCE_FILES = 'src-%04d.png'
 local SOURCE_FILE_PATTERN = '^src%-%d+%.png$'
 local MAX_VIDEO_ENCODERS = 8
+local VIDEO_BATCH_FRAMES = 6
+local MISSING_FRAMES_FAILURE = 'converted frames are missing'
 local VIDEO_FRAME_FORMAT = 'six'
-local VIDEO_FRAME_FILE_PATTERN = '^src%-%d+%.six$'
+local VIDEO_FRAME_EXTENSION = '.six'
+local SOURCE_EXTENSION_PATTERN = '%.png$'
 local DELAYS_FILE = 'delays.txt'
 local EXTRACTED_FRAME_READER = 'png'
 
@@ -29,8 +34,11 @@ local EXTRACTED_FRAME_READER = 'png'
 ---@field ffmpeg string
 
 ---@class MotionFramesProps
----@field frames string[]
+---@field frames string[] the frames converted since the last update
 ---@field delays_ms integer[]
+---@field is_complete boolean
+
+---@alias MotionUpdateListener fun(motion: MotionFramesProps?, failure: string?): boolean?
 
 ---@class motion_frames
 local motion_frames = {}
@@ -62,17 +70,10 @@ end
 
 ---@param directory string
 ---@param frame_count integer
----@param is_video boolean
 ---@return integer[]
-local function read_delays(directory, frame_count, is_video)
+local function read_delays(directory, frame_count)
   ---@type integer[]
   local delays = {}
-  if is_video then
-    for index = 1, frame_count do
-      delays[index] = math.floor(1000 / VIDEO_FRAMES_PER_SECOND)
-    end
-    return delays
-  end
   for line in
     (read_file(vim.fs.joinpath(directory, DELAYS_FILE)) or ''):gmatch '%d+'
   do
@@ -88,24 +89,23 @@ local function read_delays(directory, frame_count, is_video)
 end
 
 ---@param directory string
----@param is_video boolean
 ---@return MotionFramesProps?
-local function collect(directory, is_video)
+local function collect_animation(directory)
   ---@type string[]
   local frames = {}
   local total_bytes = 0
-  local pattern = is_video and VIDEO_FRAME_FILE_PATTERN or FRAME_FILE_PATTERN
-  for _, path in ipairs(list_sorted(directory, pattern)) do
+  for _, path in ipairs(list_sorted(directory, FRAME_FILE_PATTERN)) do
     local frame = read_file(path)
     if not frame then return nil end
     total_bytes = total_bytes + #frame
-    if total_bytes > MAX_TOTAL_BYTES then return nil end
+    if total_bytes > MAX_TOTAL_BYTES then break end
     frames[#frames + 1] = frame
   end
   if #frames < 2 then return nil end
   return {
     frames = frames,
-    delays_ms = read_delays(directory, #frames, is_video),
+    delays_ms = read_delays(directory, #frames),
+    is_complete = true,
   }
 end
 
@@ -190,18 +190,22 @@ local function build_video_command(props, directory, sources)
   return command
 end
 
+---@return integer
+local function encoder_count()
+  local parallelism = math.floor(vim.uv.available_parallelism() / 2)
+  return math.max(1, math.min(MAX_VIDEO_ENCODERS, parallelism))
+end
+
 ---@param sources string[]
 ---@return string[][]
-local function split_sources(sources)
-  local parallelism = math.floor(vim.uv.available_parallelism() / 2)
-  local count = math.max(1, math.min(MAX_VIDEO_ENCODERS, parallelism))
-  local size = math.ceil(#sources / count)
+local function split_batches(sources)
   ---@type string[][]
-  local chunks = {}
-  for first = 1, #sources, size do
-    chunks[#chunks + 1] = vim.list_slice(sources, first, first + size - 1)
+  local batches = {}
+  for first = 1, #sources, VIDEO_BATCH_FRAMES do
+    batches[#batches + 1] =
+      vim.list_slice(sources, first, first + VIDEO_BATCH_FRAMES - 1)
   end
-  return chunks
+  return batches
 end
 
 ---@param output string
@@ -243,75 +247,196 @@ local function build_extract_command(props, directory)
 end
 
 ---@param props MotionEncodeProps
----@param on_done fun(motion: MotionFramesProps?)
-function motion_frames.encode(props, on_done)
-  local directory = vim.fn.tempname()
-  vim.fn.mkdir(directory, 'p')
-  ---@param motion MotionFramesProps?
-  local function finish(motion)
-    vim.fn.delete(directory, 'rf')
-    on_done(motion)
+---@param directory string
+---@param on_update MotionUpdateListener
+local function encode_animation(props, directory, on_update)
+  local measure_command = build_measure_command(props)
+  process_runner.run_async(
+    measure_command,
+    { text = true, timeout = magick_limits.TIMEOUT_MS },
+    vim.schedule_wrap(
+      ---@param measured vim.SystemCompleted
+      function(measured)
+        if measured.code ~= 0 then
+          on_update(nil, conversion_warning.describe(measure_command, measured))
+          return
+        end
+        local pixels = sum_pixels(measured.stdout or '')
+        if not pixels or pixels > MAX_ANIMATION_PIXELS then
+          on_update(nil, nil)
+          return
+        end
+        local command = build_animation_command(props, directory)
+        process_runner.run_async(
+          command,
+          { text = false, timeout = magick_limits.TIMEOUT_MS },
+          vim.schedule_wrap(
+            ---@param result vim.SystemCompleted
+            function(result)
+              if result.code ~= 0 then
+                on_update(nil, conversion_warning.describe(command, result))
+                return
+              end
+              on_update(collect_animation(directory), nil)
+            end
+          )
+        )
+      end
+    )
+  )
+end
+
+---@param batch string[]
+---@return string[]?
+local function read_batch(batch)
+  ---@type string[]
+  local frames = {}
+  for _, source in ipairs(batch) do
+    local encoded = source:gsub(SOURCE_EXTENSION_PATTERN, VIDEO_FRAME_EXTENSION)
+    local frame = read_file(encoded)
+    if not frame then return nil end
+    frames[#frames + 1] = frame
+    vim.fn.delete(source)
+    vim.fn.delete(encoded)
   end
-  ---@param command string[]
-  local function encode_sixel(command)
+  return frames
+end
+
+---@param props MotionEncodeProps
+---@param directory string
+---@param sources string[]
+---@param on_update MotionUpdateListener
+---@param on_stopped fun()
+local function encode_video_batches(
+  props,
+  directory,
+  sources,
+  on_update,
+  on_stopped
+)
+  local batches = split_batches(sources)
+  ---@type table<integer, string[]>
+  local frames_by_batch = {}
+  local next_batch = 1
+  local delivered_batches = 0
+  local delivered_bytes = 0
+  local is_stopped = false
+  local frame_delay_ms = math.floor(1000 / VIDEO_FRAMES_PER_SECOND)
+
+  ---@param motion MotionFramesProps?
+  ---@param failure string?
+  local function stop(motion, failure)
+    is_stopped = true
+    on_update(motion, failure)
+    on_stopped()
+  end
+
+  local function deliver()
+    ---@type string[]
+    local frames = {}
+    local is_truncated = false
+    while frames_by_batch[delivered_batches + 1] and not is_truncated do
+      delivered_batches = delivered_batches + 1
+      for _, frame in ipairs(frames_by_batch[delivered_batches]) do
+        if delivered_bytes + #frame > MAX_TOTAL_BYTES then
+          is_truncated = true
+          break
+        end
+        delivered_bytes = delivered_bytes + #frame
+        frames[#frames + 1] = frame
+      end
+      frames_by_batch[delivered_batches] = nil
+    end
+    if #frames == 0 and not is_truncated then return end
+    ---@type integer[]
+    local delays = {}
+    for index = 1, #frames do
+      delays[index] = frame_delay_ms
+    end
+    local is_complete = is_truncated or delivered_batches == #batches
+    ---@type MotionFramesProps
+    local motion =
+      { frames = frames, delays_ms = delays, is_complete = is_complete }
+    if is_complete then
+      stop(motion, nil)
+    elseif on_update(motion, nil) == false then
+      is_stopped = true
+      on_stopped()
+    end
+  end
+
+  local function dispatch()
+    if is_stopped or next_batch > #batches then return end
+    local index = next_batch
+    next_batch = next_batch + 1
+    local command = build_video_command(props, directory, batches[index])
     process_runner.run_async(
       command,
       { text = false, timeout = magick_limits.TIMEOUT_MS },
       vim.schedule_wrap(
         ---@param result vim.SystemCompleted
         function(result)
-          finish(result.code == 0 and collect(directory, props.is_video) or nil)
-        end
-      )
-    )
-  end
-  if not props.is_video then
-    process_runner.run_async(
-      build_measure_command(props),
-      { text = true, timeout = magick_limits.TIMEOUT_MS },
-      vim.schedule_wrap(
-        ---@param result vim.SystemCompleted
-        function(result)
-          local pixels = result.code == 0 and sum_pixels(result.stdout or '')
-          if not pixels or pixels > MAX_ANIMATION_PIXELS then
-            finish(nil)
+          if is_stopped then return end
+          local frames = result.code == 0 and read_batch(batches[index])
+          if not frames then
+            stop(
+              nil,
+              result.code == 0 and MISSING_FRAMES_FAILURE
+                or conversion_warning.describe(command, result)
+            )
             return
           end
-          encode_sixel(build_animation_command(props, directory))
+          frames_by_batch[index] = frames
+          deliver()
+          dispatch()
         end
       )
     )
+  end
+
+  for _ = 1, encoder_count() do
+    dispatch()
+  end
+end
+
+---@param props MotionEncodeProps
+---@param on_update MotionUpdateListener
+function motion_frames.encode(props, on_update)
+  local directory = vim.fn.tempname()
+  vim.fn.mkdir(directory, 'p')
+  local function remove_directory() vim.fn.delete(directory, 'rf') end
+  if not props.is_video then
+    encode_animation(props, directory, function(motion, failure)
+      remove_directory()
+      return on_update(motion, failure)
+    end)
     return
   end
+  local extract_command = build_extract_command(props, directory)
   process_runner.run_async(
-    build_extract_command(props, directory),
+    extract_command,
     { text = false, timeout = magick_limits.TIMEOUT_MS },
     vim.schedule_wrap(
       ---@param result vim.SystemCompleted
       function(result)
         local sources = list_sorted(directory, SOURCE_FILE_PATTERN)
         if result.code ~= 0 or #sources < 2 then
-          finish(nil)
+          remove_directory()
+          on_update(
+            nil,
+            result.code ~= 0
+                and conversion_warning.describe(extract_command, result)
+              or nil
+          )
           return
         end
-        local chunks = split_sources(sources)
-        local remaining = #chunks
-        local has_failed = false
-        for _, chunk in ipairs(chunks) do
-          process_runner.run_async(
-            build_video_command(props, directory, chunk),
-            { text = false, timeout = magick_limits.TIMEOUT_MS },
-            vim.schedule_wrap(
-              ---@param encoded vim.SystemCompleted
-              function(encoded)
-                has_failed = has_failed or encoded.code ~= 0
-                remaining = remaining - 1
-                if remaining > 0 then return end
-                finish(not has_failed and collect(directory, true) or nil)
-              end
-            )
-          )
-        end
+        encode_video_batches(
+          props,
+          directory,
+          sources,
+          on_update,
+          remove_directory
+        )
       end
     )
   )
