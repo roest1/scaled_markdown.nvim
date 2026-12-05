@@ -19,6 +19,11 @@ local WINDOW_ROW_MARGIN = 2
 ---@field src? string
 ---@field width? string
 ---@field is_centered? boolean
+---@field video? VideoBlockProps a <video> tag, in place of an image
+
+---@class VideoBlockProps
+---@field autoplay boolean
+---@field loop boolean
 
 ---@class ImageTextAreaProps
 ---@field width integer
@@ -74,6 +79,17 @@ local function check_wrap(context_dto, area, line)
   return true, wo.conceallevel > 0
 end
 
+---@param block ImageBlockProps
+---@param path string
+---@return MotionProps?
+local function resolve_motion(block, path)
+  if block.video then
+    return block.video.autoplay and { loop = block.video.loop } or nil
+  end
+  if image_service.is_animated_format(path) then return { loop = true } end
+  return nil
+end
+
 ---@param context_dto RenderContextProps<MaxWidthProps>
 ---@param area ImageTextAreaProps
 ---@param picture_width integer
@@ -82,13 +98,14 @@ end
 ---@return ImageArtProps?
 local function request_art(context_dto, area, picture_width, block, indent)
   local source = image_source.resolve(context_dto.buf, block.src)
-  if not source then return nil end
+  if not source or not image_service.can_draw(source.path) then return nil end
   local max_columns = math.max(1, picture_width - indent)
   local art = image_service.request {
     source = source,
     max_columns = max_columns,
     max_rows = math.max(1, area.height - WINDOW_ROW_MARGIN),
     width_columns = image_service.parse_width(block.width, max_columns),
+    motion = resolve_motion(block, source.path),
   }
   return art or nil
 end

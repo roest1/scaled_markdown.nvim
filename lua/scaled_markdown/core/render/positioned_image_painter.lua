@@ -26,6 +26,8 @@ local painted_signature = EMPTY_SIGNATURE
 local painted_entries = {}
 local is_paint_scheduled = false
 local needs_repaint = false
+---@type fun(screen_placements: ScreenImagePlacementProps[])?
+local painted_listener = nil
 
 ---@param screen_placements ScreenImagePlacementProps[]
 ---@return string[]
@@ -109,6 +111,7 @@ function positioned_image_painter.paint()
   painted_signature = signature
   remember_painted(entries)
   needs_repaint = false
+  if painted_listener then painted_listener(screen_placements) end
   if #screen_placements == 0 then return end
   vim.api.nvim_ui_send(positioned_image_painter.build_output(screen_placements))
 end
@@ -131,6 +134,12 @@ function positioned_image_painter.reset()
   painted_signature = EMPTY_SIGNATURE
   painted_entries = {}
   needs_repaint = false
+  if painted_listener then painted_listener {} end
+end
+
+---@param listener fun(screen_placements: ScreenImagePlacementProps[])
+function positioned_image_painter.set_painted_listener(listener)
+  painted_listener = listener
 end
 
 return positioned_image_painter

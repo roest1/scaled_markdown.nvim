@@ -20,6 +20,8 @@
 ---@class ImagesProps
 ---@field enabled? boolean
 ---@field command? string
+---@field animate? boolean
+---@field ffmpeg? string
 
 ---@class ConfigProps
 ---@field enabled? boolean
