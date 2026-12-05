@@ -56,6 +56,8 @@ local function validate_config(config)
   vim.validate('images', config.images, 'table')
   vim.validate('images.enabled', config.images.enabled, 'boolean')
   vim.validate('images.command', config.images.command, 'string')
+  vim.validate('images.animate', config.images.animate, 'boolean')
+  vim.validate('images.ffmpeg', config.images.ffmpeg, 'string')
   vim.validate('mods', config.mods, 'table')
   vim.validate(
     'terminal.graphics_protocol',

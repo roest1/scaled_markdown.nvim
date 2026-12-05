@@ -6,6 +6,7 @@ local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local plugin_session = require 'helpers.plugin_session'
 local environment = require 'helpers.environment'
 local spec = require 'harness.spec'
+local stub = require 'harness.stub'
 local terminal_capability =
   require 'scaled_markdown.core.terminal.terminal_capability'
 
@@ -174,6 +175,29 @@ spec.describe('image_service', function()
       expect.truthy(image_service.request(first), 'recently used kept')
       expect.is_nil(image_service.request(fake_request(2)), 'oldest evicted')
     end)
+  end)
+
+  spec.it('warns once when a picture cannot be converted', function()
+    local notifications = stub.spy(vim, 'notify')
+    with_fake_magick(function()
+      process_runner.run_async = function(command, _, on_exit)
+        commands[#commands + 1] = command
+        on_exit {
+          code = 1,
+          signal = 0,
+          stderr = 'magick: Disk quota exceeded @ error/blob.c/WriteBlob/1\n',
+        }
+      end
+      expect.equal(convert(fake_request(MAX_COLUMNS)), false, 'failed')
+      expect.equal(convert(fake_request(MAX_COLUMNS - 1)), false, 'again')
+    end)
+    expect.equal(#notifications, 1, 'one warning')
+    expect.equal(
+      notifications[1][1],
+      '[scaled_markdown] cat.png keeps its label: magick: Disk quota exceeded',
+      'message'
+    )
+    expect.equal(notifications[1][2], vim.log.levels.WARN, 'level')
   end)
 
   spec.it('needs a sixel terminal', function()

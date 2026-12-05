@@ -21,6 +21,9 @@ local IMAGE_LABEL_ATTRIBUTES = { 'alt', 'title' }
 local IMAGE_SOURCE_ATTRIBUTE = 'src'
 local IMAGE_WIDTH_ATTRIBUTE = 'width'
 local ALIGN_ATTRIBUTE = 'align'
+local VIDEO_ELEMENT = 'video'
+local AUTOPLAY_ATTRIBUTE = 'autoplay'
+local LOOP_ATTRIBUTE = 'loop'
 local CENTER_ALIGNMENT = 'center'
 local NORMAL_HIGHLIGHT = 'Normal'
 
@@ -100,16 +103,39 @@ end
 
 ---@param state HtmlRenderStateProps
 ---@param tag HtmlTagProps
+---@return integer
+local function resolve_end_col(state, tag)
+  if tag.name ~= VIDEO_ELEMENT then return tag.end_col end
+  for _, element in ipairs(state.elements) do
+    local closing_tag = element.closing_tag
+    if
+      element.opening_tag == tag
+      and closing_tag
+      and closing_tag.end_row == tag.start_row
+    then
+      return closing_tag.end_col
+    end
+  end
+  return tag.end_col
+end
+
+---@param state HtmlRenderStateProps
+---@param tag HtmlTagProps
 ---@return boolean
 local function draw_picture(state, tag)
   if tag.start_row ~= tag.end_row then return false end
+  local attributes = tag.attributes
   local is_drawn = image_block.render(state.context, {
     row = tag.start_row,
     start_col = tag.start_col,
-    end_col = tag.end_col,
-    src = tag.attributes[IMAGE_SOURCE_ATTRIBUTE],
-    width = tag.attributes[IMAGE_WIDTH_ATTRIBUTE],
+    end_col = resolve_end_col(state, tag),
+    src = attributes[IMAGE_SOURCE_ATTRIBUTE],
+    width = attributes[IMAGE_WIDTH_ATTRIBUTE],
     is_centered = is_centered(state, tag),
+    video = tag.name == VIDEO_ELEMENT and {
+      autoplay = attributes[AUTOPLAY_ATTRIBUTE] ~= nil,
+      loop = attributes[LOOP_ATTRIBUTE] ~= nil,
+    } or nil,
   })
   if is_drawn then state.anchored_rows[tag.start_row] = true end
   return is_drawn
@@ -140,6 +166,13 @@ local function render_tag(state, tag)
     return
   end
   if not html_element_config.is_enabled(state.mod_config, tag.name) then
+    return
+  end
+  if
+    tag.name == VIDEO_ELEMENT
+    and tag.kind ~= HTML_TAG_KIND_ENUM.CLOSING
+    and draw_picture(state, tag)
+  then
     return
   end
   if tag.name == html_element_config.IMAGE_ELEMENT then

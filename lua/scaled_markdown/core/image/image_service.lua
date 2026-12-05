@@ -1,8 +1,13 @@
 local GRAPHICS_PROTOCOL_ENUM =
   require 'scaled_markdown.core.enums.graphics_protocol_enum'
+local animation_player = require 'scaled_markdown.core.image.animation_player'
 local config_store = require 'scaled_markdown.core.config.config_store'
+local conversion_warning =
+  require 'scaled_markdown.core.image.conversion_warning'
 local graphics_image_registry =
   require 'scaled_markdown.core.text_art.graphics_image_registry'
+local image_source = require 'scaled_markdown.core.image.image_source'
+local magick_limits = require 'scaled_markdown.core.image.magick_limits'
 local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local terminal_capability =
   require 'scaled_markdown.core.terminal.terminal_capability'
@@ -10,31 +15,19 @@ local terminal_cell_size =
   require 'scaled_markdown.core.terminal.terminal_cell_size'
 local terminal_image_background =
   require 'scaled_markdown.core.terminal.terminal_image_background'
+local motion_frames = require 'scaled_markdown.core.image.motion_frames'
 
 local CSS_PIXELS_PER_COLUMN = 10
 local VECTOR_DENSITY = '288'
 ---@type table<string, boolean>
 local VECTOR_READERS = { rsvg = true, svgz = true }
+---@type table<string, boolean>
+local ANIMATED_EXTENSIONS = { gif = true, webp = true }
+local POSTER_FILE = 'poster.png'
+local STILL_OUTCOME = 'stays still'
+local LABEL_OUTCOME = 'keeps its label'
+local POSTER_READER = 'png'
 local FIRST_FRAME_SUFFIX = '[0]'
----@type string[]
-local RESOURCE_LIMITS = {
-  '-limit',
-  'disk',
-  '1GiB',
-  '-limit',
-  'width',
-  '16KP',
-  '-limit',
-  'height',
-  '16KP',
-  '-limit',
-  'area',
-  '128MP',
-  '-limit',
-  'time',
-  '60',
-}
-local CONVERSION_TIMEOUT_MS = 60000
 local CACHE_CAPACITY = 64
 local CACHE_BYTE_BUDGET = 128 * 1024 * 1024
 local WHOLE_IMAGE_FILE = 'whole.six'
@@ -52,11 +45,15 @@ local FAILED_RESULT = false
 ---@field rows integer
 ---@field byte_count integer
 
+---@class MotionProps
+---@field loop boolean
+
 ---@class ImageRequestProps
 ---@field source ImageSourceProps
 ---@field max_columns integer
 ---@field max_rows integer
 ---@field width_columns? integer
+---@field motion? MotionProps play it, when it has more than one frame
 
 ---@class image_service
 local image_service = {}
@@ -76,6 +73,27 @@ local ready_listener = nil
 ---@return ImagesProps
 local function images_config()
   return config_store.get().images --[[@as ImagesProps]]
+end
+
+---@param path string
+---@return string
+local function extension(path) return vim.fn.fnamemodify(path, ':e'):lower() end
+
+---@param path string
+---@return boolean
+function image_service.is_video(path) return image_source.is_video(path) end
+
+---@param path string
+---@return boolean
+function image_service.is_animated_format(path)
+  return ANIMATED_EXTENSIONS[extension(path)] == true
+end
+
+---@param path string
+---@return boolean
+function image_service.can_draw(path)
+  return not image_service.is_video(path)
+    or vim.fn.executable(images_config().ffmpeg) == 1
 end
 
 ---@return boolean
@@ -103,9 +121,10 @@ end
 ---@param request ImageRequestProps
 ---@param cell_size CellSizeProps
 ---@param directory string
+---@param path string the image file, or a video's first frame
+---@param reader string the ImageMagick reader for that file
 ---@return string[]
-local function build_command(request, cell_size, directory)
-  local path = request.source.path
+local function build_command(request, cell_size, directory, path, reader)
   local columns =
     math.min(request.width_columns or math.huge, request.max_columns)
   local geometry = ('%dx%d'):format(
@@ -115,14 +134,14 @@ local function build_command(request, cell_size, directory)
   if not request.width_columns then geometry = geometry .. '>' end
   ---@type string[]
   local command = { images_config().command }
-  vim.list_extend(command, RESOURCE_LIMITS)
-  if VECTOR_READERS[request.source.reader] then
+  vim.list_extend(command, magick_limits.ARGUMENTS)
+  if VECTOR_READERS[reader] then
     vim.list_extend(command, { '-density', VECTOR_DENSITY })
   end
   vim.list_extend(command, {
     '-background',
     terminal_image_background.resolve(),
-    request.source.reader .. ':' .. path .. FIRST_FRAME_SUFFIX,
+    reader .. ':' .. path .. FIRST_FRAME_SUFFIX,
     '-flatten',
     '-resize',
     geometry,
@@ -199,12 +218,18 @@ local function mark_used(key)
   last_use_by_key[key] = use_counter
 end
 
+---@param art ImageArtProps
+local function release(art)
+  animation_player.forget(art.positioned_image_id)
+  graphics_image_registry.release(art)
+end
+
 ---@param key string
 local function forget(key)
   local art = cached_art_by_key[key]
   if art == nil then return end
   if art then
-    graphics_image_registry.release(art)
+    release(art)
     cached_bytes = cached_bytes - art.byte_count
   end
   cached_art_by_key[key] = nil
@@ -241,26 +266,128 @@ end
 
 ---@param key string
 ---@param request ImageRequestProps
+---@param art ImageArtProps
+local function animate(key, request, art)
+  local images = images_config()
+  local motion = request.motion
+  if not (motion and images.animate) then return end
+  local image = graphics_image_registry.positioned(art.positioned_image_id)
+  local width, height = (image and image.payload or ''):match(
+    RASTER_ATTRIBUTES_PATTERN
+  )
+  if not width then return end
+  local path = request.source.path
+  local is_playing = false
+  motion_frames.encode({
+    path = path,
+    reader = request.source.reader,
+    is_video = image_service.is_video(path),
+    width = tonumber(width) --[[@as integer]],
+    height = tonumber(height) --[[@as integer]],
+    background = terminal_image_background.resolve(),
+    magick = images.command,
+    ffmpeg = images.ffmpeg,
+  }, function(frames, failure)
+    if cached_art_by_key[key] ~= art then return false end
+    if not frames then
+      if failure then
+        conversion_warning.report(path, STILL_OUTCOME, failure)
+      end
+      if is_playing then animation_player.stop(art.positioned_image_id) end
+      return false
+    end
+    if is_playing then
+      animation_player.append(
+        art.positioned_image_id,
+        frames.frames,
+        frames.delays_ms,
+        frames.is_complete
+      )
+    else
+      animation_player.register(
+        art.positioned_image_id,
+        frames.frames,
+        frames.delays_ms,
+        motion.loop,
+        frames.is_complete
+      )
+      is_playing = true
+    end
+    local frame_bytes = 0
+    for _, frame in ipairs(frames.frames) do
+      frame_bytes = frame_bytes + #frame
+    end
+    art.byte_count = art.byte_count + frame_bytes
+    cached_bytes = cached_bytes + frame_bytes
+    evict_over_budget(key)
+    return cached_art_by_key[key] == art
+  end)
+end
+
+---@param key string
+---@param request ImageRequestProps
 ---@param cell_size CellSizeProps
 local function start(key, request, cell_size)
   pending_keys[key] = true
   local directory = vim.fn.tempname()
   vim.fn.mkdir(directory, 'p')
-  process_runner.run_async(
-    build_command(request, cell_size, directory),
-    { text = false, timeout = CONVERSION_TIMEOUT_MS },
-    ---@param result vim.SystemCompleted
-    function(result)
-      vim.schedule(function()
-        pending_keys[key] = nil
-        store(
-          key,
-          result.code == 0 and register(directory, cell_size) or FAILED_RESULT
-        )
-        vim.fn.delete(directory, 'rf')
-        if ready_listener then ready_listener() end
-      end)
+  ---@param command string[]
+  ---@param result vim.SystemCompleted
+  local function on_converted(command, result)
+    if result.code ~= 0 then
+      conversion_warning.report(
+        request.source.path,
+        LABEL_OUTCOME,
+        conversion_warning.describe(command, result)
+      )
     end
+    pending_keys[key] = nil
+    local art = result.code == 0 and register(directory, cell_size)
+      or FAILED_RESULT
+    store(key, art)
+    vim.fn.delete(directory, 'rf')
+    if art then animate(key, request, art) end
+    if ready_listener then ready_listener() end
+  end
+  ---@param path string
+  ---@param reader string
+  local function convert(path, reader)
+    local command = build_command(request, cell_size, directory, path, reader)
+    process_runner.run_async(
+      command,
+      { text = false, timeout = magick_limits.TIMEOUT_MS },
+      vim.schedule_wrap(function(result) on_converted(command, result) end)
+    )
+  end
+  if not image_service.is_video(request.source.path) then
+    convert(request.source.path, request.source.reader)
+    return
+  end
+  local poster = vim.fs.joinpath(directory, POSTER_FILE)
+  local poster_command = {
+    images_config().ffmpeg,
+    '-v',
+    'error',
+    '-protocol_whitelist',
+    'file',
+    '-f',
+    request.source.reader,
+    '-i',
+    request.source.path,
+    '-frames:v',
+    '1',
+    poster,
+  }
+  process_runner.run_async(
+    poster_command,
+    { text = false, timeout = magick_limits.TIMEOUT_MS },
+    vim.schedule_wrap(function(result)
+      if result.code ~= 0 then
+        on_converted(poster_command, result)
+        return
+      end
+      convert(poster, POSTER_READER)
+    end)
   )
 end
 
@@ -274,6 +401,7 @@ function image_service.request(request)
     request.max_columns,
     request.max_rows,
     request.width_columns or '',
+    request.motion and tostring(request.motion.loop) or '',
     cell_size.width,
     cell_size.height,
     terminal_image_background.resolve(),
@@ -302,6 +430,8 @@ function image_service.clear_cache()
   for key in pairs(cached_art_by_key) do
     forget(key)
   end
+  animation_player.reset()
+  conversion_warning.reset()
 end
 
 ---@return integer count
