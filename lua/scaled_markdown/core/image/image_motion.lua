@@ -41,7 +41,8 @@ end
 ---@param request ImageRequestProps
 ---@param art ImageArtProps
 ---@param on_ready fun()
-function image_motion.start(key, request, art, on_ready)
+---@param source_frame_rate? number
+function image_motion.start(key, request, art, on_ready, source_frame_rate)
   local images = config_store.get().images --[[@as ImagesProps]]
   local videos = config_store.get().videos --[[@as VideosProps]]
   local source = request.source
@@ -62,7 +63,10 @@ function image_motion.start(key, request, art, on_ready)
         or terminal_image_background.resolve(),
       magick = images.command,
       ffmpeg = videos.ffmpeg --[[@as string]],
-      video_frame_rate = videos.frame_rate --[[@as number]],
+      video_frame_rate = math.min(
+        videos.frame_rate --[[@as number]],
+        source_frame_rate or math.huge
+      ),
     },
     sound = resolve_sound(request),
     on_ready = on_ready,

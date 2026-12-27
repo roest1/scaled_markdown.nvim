@@ -10,6 +10,7 @@ local image_service = require 'scaled_markdown.core.image.image_service'
 local process_runner = require 'scaled_markdown.core.text_art.process_runner'
 local plugin_session = require 'helpers.plugin_session'
 local environment = require 'helpers.environment'
+local source_frame_rate = require 'scaled_markdown.core.image.source_frame_rate'
 local spec = require 'harness.spec'
 local stub = require 'harness.stub'
 local terminal_capability =
@@ -419,6 +420,34 @@ spec.describe('image_service', function()
     convert(request)
     image_service.clear_cache()
     expect.equal(frame_rate, 24, 'frame rate')
+  end)
+
+  spec.it('plays a video no faster than its own frame rate', function()
+    stub.replace(process_runner, 'run_async', fake_run_async)
+    stub.replace(source_frame_rate, 'read', function() return 24 end)
+    ---@type number[]
+    local frame_rates = {}
+    stub.replace(
+      image_animator,
+      'start',
+      ---@param props ImageAnimatorProps
+      function(props)
+        frame_rates[#frame_rates + 1] = props.encode.video_frame_rate
+      end
+    )
+    for _, frame_rate in ipairs { 60, 12 } do
+      plugin_session.start {
+        renderer = 'plain',
+        videos = { frame_rate = frame_rate },
+      }
+      image_service.clear_cache()
+      local request = fake_request(MAX_COLUMNS)
+      request.source = { path = '/clip.mp4', reader = 'mov', version = '1' }
+      request.motion = { autoplay = true, loop = false }
+      convert(request)
+    end
+    image_service.clear_cache()
+    expect.deep_equal(frame_rates, { 24, 12 }, 'frame rates')
   end)
 
   spec.it('plays a video in jpeg where the terminal shows it', function()
