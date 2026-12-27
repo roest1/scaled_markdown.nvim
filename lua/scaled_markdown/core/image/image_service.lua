@@ -23,6 +23,7 @@ local magick_source = require 'scaled_markdown.core.image.magick_source'
 local placeholder_converter =
   require 'scaled_markdown.core.image.placeholder_converter'
 local sixel_converter = require 'scaled_markdown.core.image.sixel_converter'
+local source_frame_rate = require 'scaled_markdown.core.image.source_frame_rate'
 local terminal_capability =
   require 'scaled_markdown.core.terminal.terminal_capability'
 local terminal_cell_size =
@@ -119,13 +120,14 @@ local function report_ready()
 end
 
 ---@param source ImageSourceProps
----@param poster string
+---@param directory string
 ---@return string[]
-local function build_poster_command(source, poster)
+local function build_poster_command(source, directory)
+  local poster = vim.fs.joinpath(directory, POSTER_FILE)
   local command = ffmpeg_input.quiet_command(ffmpeg_command())
   vim.list_extend(command, ffmpeg_input.arguments(source.reader, source.path))
   vim.list_extend(command, { '-frames:v', '1', poster })
-  return command
+  return vim.list_extend(command, source_frame_rate.output_arguments(directory))
 end
 
 ---@param conversion ImageConversionProps
@@ -137,10 +139,9 @@ local function build_commands(conversion, source, box, directory)
   ---@type string[][]
   local commands = {}
   if image_source.is_video(source.path) then
-    local poster = vim.fs.joinpath(directory, POSTER_FILE)
-    commands[1] = build_poster_command(source, poster)
+    commands[1] = build_poster_command(source, directory)
     source = {
-      path = poster,
+      path = vim.fs.joinpath(directory, POSTER_FILE),
       reader = IMAGE_READER_ENUM.PNG,
       version = source.version,
     }
@@ -186,7 +187,13 @@ local function finish(conversion, directory, command, result)
     art.box = box
     image_cache.store(conversion.key, art)
     if moves then
-      image_motion.start(conversion.key, request, art, report_ready)
+      image_motion.start(
+        conversion.key,
+        request,
+        art,
+        report_ready,
+        source_frame_rate.read(directory)
+      )
     end
   elseif not changed_meanwhile(request.source) then
     image_cache.store_failure(box)
