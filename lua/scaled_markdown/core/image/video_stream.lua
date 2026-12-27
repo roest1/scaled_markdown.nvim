@@ -12,6 +12,9 @@ local MAX_CONVERTING = 2
 local REQUIRED_CHUNKS = 2
 local MIN_FRAME_RATE = 1
 local CATCH_UP_RATIO = 0.9
+local SPEED_UP_RATIO = 1.25
+local MIN_CHUNKS_IN_TIME = 4
+local MAX_SPAN_FRAMES = CHUNK_FRAMES * 4
 
 ---@class VideoChunkSpanProps
 ---@field start_seconds number
@@ -29,6 +32,9 @@ local CATCH_UP_RATIO = 0.9
 ---@field props VideoStreamProps
 ---@field decoder VideoDecoderProps
 ---@field frame_rate number
+---@field full_frame_rate number
+---@field chunks_in_time integer
+---@field needed_chunks_in_time integer
 ---@field spans VideoChunkSpanProps[]
 ---@field is_converting table<integer, boolean>
 ---@field converting_count integer
@@ -67,7 +73,7 @@ local function plan_span(stream, index)
   end
   local wanted_frames =
     number_rounding.round(planned.seconds * stream.frame_rate)
-  local frame_count = math.max(1, math.min(CHUNK_FRAMES, wanted_frames))
+  local frame_count = math.max(1, math.min(MAX_SPAN_FRAMES, wanted_frames))
   return {
     start_seconds = planned.start_seconds,
     frame_rate = frame_count / planned.seconds,
@@ -76,10 +82,27 @@ local function plan_span(stream, index)
 end
 
 ---@param stream VideoStreamStateProps
+local function speed_up_when_in_time(stream)
+  if stream.frame_rate >= stream.full_frame_rate then return end
+  stream.chunks_in_time = stream.chunks_in_time + 1
+  if stream.chunks_in_time < stream.needed_chunks_in_time then return end
+  stream.chunks_in_time = 0
+  stream.frame_rate =
+    math.min(stream.full_frame_rate, stream.frame_rate * SPEED_UP_RATIO)
+end
+
+---@param stream VideoStreamStateProps
 ---@param span VideoSpanProps
-local function slow_down_when_late(stream, span)
+local function adapt_frame_rate(stream, span)
   local late_ms = animation_player.late_ms(stream.props.art.positioned_image_id)
-  if late_ms == 0 then return end
+  if late_ms == 0 then
+    speed_up_when_in_time(stream)
+    return
+  end
+  if stream.frame_rate < stream.full_frame_rate then
+    stream.needed_chunks_in_time = stream.needed_chunks_in_time * 2
+  end
+  stream.chunks_in_time = 0
   local seconds = span.frame_count / span.frame_rate
   local kept_up_rate = span.frame_count
     / (seconds + late_ms / CORE_CONSTANTS.MILLISECONDS_PER_SECOND)
@@ -119,7 +142,7 @@ local function receive(stream, index, span, frames)
     stream.props.window.finish(#frames > 0 and index or index - 1)
   end
   if #frames == 0 then return end
-  if stream.is_started then slow_down_when_late(stream, span) end
+  if stream.is_started then adapt_frame_rate(stream, span) end
   local frame_ms = CORE_CONSTANTS.MILLISECONDS_PER_SECOND / span.frame_rate
   ---@type number[]
   local delays_ms = {}
@@ -183,13 +206,15 @@ end
 
 ---@param props VideoStreamProps
 function video_stream.start(props)
+  local frame_rate =
+    math.min(props.encode.video_frame_rate, animation_player.MAX_FRAME_RATE)
   video_stream.pull {
     props = props,
     decoder = video_decoder.new(),
-    frame_rate = math.min(
-      props.encode.video_frame_rate,
-      animation_player.MAX_FRAME_RATE
-    ),
+    frame_rate = frame_rate,
+    full_frame_rate = frame_rate,
+    chunks_in_time = 0,
+    needed_chunks_in_time = MIN_CHUNKS_IN_TIME,
     spans = {},
     is_converting = {},
     converting_count = 0,

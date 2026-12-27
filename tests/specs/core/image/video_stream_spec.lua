@@ -200,6 +200,48 @@ spec.describe('video_stream', function()
     expect.equal(span.frame_count, CHUNK_FRAMES, 'frames')
   end)
 
+  spec.it('returns to its full rate once it keeps up again', function()
+    local stream = start(true)
+    answer(1)
+    late_ms = 1000
+    answer(2)
+    late_ms = 0
+    expect.truthy(requests[3].span.frame_rate == 12, 'asked before')
+    for index = 3, 30 do
+      playing_chunk = index - 1
+      stream.pull()
+      answer(index)
+    end
+    expect.truthy(requests[4].span.frame_rate < 6, 'slowed down')
+    expect.equal(requests[#requests].span.frame_rate, 12, 'full rate')
+  end)
+
+  spec.it('waits longer to speed up each time it falls behind', function()
+    local stream = start(true)
+    answer(1)
+    ---@param first integer
+    ---@return integer
+    local function count_until_faster(first)
+      late_ms = 1000
+      answer(first)
+      late_ms = 0
+      playing_chunk = first
+      stream.pull()
+      local index = first + 1
+      local slow_rate = requests[first + 2].span.frame_rate
+      while requests[#requests].span.frame_rate <= slow_rate do
+        answer(index)
+        playing_chunk = index
+        stream.pull()
+        index = index + 1
+      end
+      return index - first
+    end
+    local first_wait = count_until_faster(2)
+    local second_wait = count_until_faster(#requests - 1)
+    expect.truthy(second_wait > first_wait, 'longer')
+  end)
+
   spec.it('plays no faster than the player can show', function()
     start(true, animation_player.MAX_FRAME_RATE * 2)
     expect.equal(
