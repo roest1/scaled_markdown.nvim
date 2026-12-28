@@ -15,6 +15,7 @@ local screen_image_geometry =
 local MIN_TICK_MS = 5
 local MAX_TICK_MS = 20
 local TICKS_PER_FRAME = 4
+local MAX_CATCH_UP_MS = 1000
 local FLASH_HOLD_MS = 500
 local FLASH_FADE_MS = 700
 local FLASH_STEP_MS = 60
@@ -59,6 +60,7 @@ local is_heard_by_path = {}
 local playing_placements = {}
 ---@type uv.uv_timer_t?
 local timer = nil
+local last_tick_ms = 0
 
 local function stop_timer()
   if not timer then return end
@@ -148,14 +150,17 @@ end
 
 ---@param animation AnimationProps
 ---@param now number
-local function advance(animation, now)
+---@param is_catching_up? boolean
+local function advance(animation, now, is_catching_up)
   local position = animation.window.find_next(animation.position)
   if not position or now < animation.due_ms then return end
   local is_new_chunk = position.chunk ~= animation.position.chunk
   local frame, delay_ms = animation.window.read(position)
   animation.position = position
   animation.frame = frame
-  animation.due_ms = math.max(now, animation.due_ms + delay_ms)
+  local next_due_ms = animation.due_ms + delay_ms
+  animation.due_ms = is_catching_up and next_due_ms
+    or math.max(now, next_due_ms)
   if animation.sound and position.chunk == 1 and position.frame == 1 then
     animation.sound.rewind()
   end
@@ -182,9 +187,35 @@ end
 
 ---@param animation AnimationProps
 ---@param now number
-local function advance_in_time(animation, now)
+---@param previous_tick_ms number
+---@return boolean
+local function is_late_by_stall(animation, now, previous_tick_ms)
+  return animation.due_ms > previous_tick_ms
+    and now - animation.due_ms <= MAX_CATCH_UP_MS
+end
+
+---@param animation AnimationProps
+---@param now number
+local function catch_up(animation, now)
+  while is_frame_due(animation, now) do
+    advance(animation, now, true)
+  end
+  animation.due_ms = math.max(now, animation.due_ms)
+end
+
+---@param animation AnimationProps
+---@param now number
+---@param previous_tick_ms number
+local function advance_in_time(animation, now, previous_tick_ms)
+  if not is_sounding(animation) then
+    if is_late_by_stall(animation, now, previous_tick_ms) then
+      catch_up(animation, now)
+    else
+      advance(animation, now)
+    end
+    return
+  end
   advance(animation, now)
-  if not is_sounding(animation) then return end
   while follow_sound(animation, now) and is_frame_due(animation, now) do
     advance(animation, now)
   end
@@ -242,6 +273,8 @@ end
 
 local function tick()
   local now = vim.uv.now()
+  local previous_tick_ms = last_tick_ms
+  last_tick_ms = now
   local is_terminal_busy = frame_pacer.is_waiting()
   local has_running = false
   local is_held_by_image_id = update_sounds(now)
@@ -281,7 +314,7 @@ local function tick()
   end
   for image_id in pairs(is_shown_by_image_id) do
     local animation = animations_by_image_id[image_id]
-    advance_in_time(animation, now)
+    advance_in_time(animation, now, previous_tick_ms)
     animation.is_unsent = is_terminal_busy
     if not is_terminal_busy then show_frame(image_id, animation, now) end
   end
@@ -304,6 +337,7 @@ local function start_timer()
   timer = vim.uv.new_timer()
   if not timer then return end
   local tick_ms = resolve_tick_ms()
+  last_tick_ms = vim.uv.now()
   timer:start(tick_ms, tick_ms, vim.schedule_wrap(tick))
 end
 
