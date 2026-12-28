@@ -16,6 +16,11 @@ local FRAME_DELAY_MS = 40
 local SLOW_FRAME_DELAY_MS = 10000
 local ICON_HOLD_MS = 300
 local WAIT_MS = 1000
+---@type string[]
+local NUMBERED_FRAMES = {}
+for index = 1, 8 do
+  NUMBERED_FRAMES[index] = 'frame ' .. index
+end
 ---@type table<integer, integer>
 local TICK_MS_BY_FRAME_RATE = { [12] = 20, [30] = 8, [60] = 5, [144] = 5 }
 
@@ -69,6 +74,26 @@ local visible_placements = {}
 local function paint(placements)
   visible_placements = placements
   animation_player.on_painted(placements)
+end
+
+---@return fun(elapsed_ms: integer) advance_clock
+local function control_clock()
+  local clock = 0
+  ---@type fun()?
+  local tick = nil
+  stub.replace(vim.uv, 'now', function() return clock end)
+  stub.replace(vim, 'schedule_wrap', function(callback) return callback end)
+  stub.replace(vim.uv, 'new_timer', function()
+    return {
+      start = function(_, _, _, callback) tick = callback end,
+      stop = function() end,
+      close = function() end,
+    }
+  end)
+  return function(elapsed_ms)
+    clock = clock + elapsed_ms
+    if tick then tick() end
+  end
 end
 
 ---@return string[]
@@ -132,6 +157,45 @@ spec.describe('animation_player', function()
     vim.wait(WAIT_MS, function() return clock - start >= 600 end)
     animation_player.reset()
     expect.equal(#sent, 12, 'one frame per 50 ms over 600 ms')
+  end)
+
+  spec.it('skips the frames missed while Neovim was busy', function()
+    local sent = capture_sent()
+    local advance_clock = control_clock()
+    local image_id = register_frames(true, NUMBERED_FRAMES, 50)
+    paint { { screen_row = 1, screen_col = 1, image_id = image_id } }
+    advance_clock(10)
+    expect.equal(#sent, 0, 'nothing due yet')
+    advance_clock(210)
+    expect.equal(#sent, 1, 'sent once')
+    expect.matches(sent[1] or '', 'frame 5', 'the frame of this moment')
+    advance_clock(20)
+    expect.equal(#sent, 1, 'the next one is not due')
+    advance_clock(10)
+    expect.matches(sent[2] or '', 'frame 6', 'back on time')
+  end)
+
+  spec.it('plays on where it was after a long stop', function()
+    local sent = capture_sent()
+    local advance_clock = control_clock()
+    local image_id = register_frames(true, NUMBERED_FRAMES, 50)
+    paint { { screen_row = 1, screen_col = 1, image_id = image_id } }
+    advance_clock(60000)
+    expect.matches(sent[1] or '', 'frame 2', 'the next frame')
+  end)
+
+  spec.it('skips nothing after waiting for frames to be converted', function()
+    local sent = capture_sent()
+    local advance_clock = control_clock()
+    local image_id, window = register_first_chunk(true)
+    paint { { screen_row = 1, screen_col = 1, image_id = image_id } }
+    advance_clock(FRAME_DELAY_MS)
+    advance_clock(FRAME_DELAY_MS)
+    advance_clock(FRAME_DELAY_MS * 3)
+    window.put(2, chunk_of { 'three', 'four', 'five' })
+    advance_clock(1)
+    expect.equal(#sent, 2, 'two steps')
+    expect.matches(sent[2] or '', 'three', 'the first new frame')
   end)
 
   spec.it('pauses a picture that is not painted whole', function()
